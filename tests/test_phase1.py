@@ -1,4 +1,4 @@
-﻿from unittest.mock import Mock
+from unittest.mock import Mock
 import numpy as np
 from src.chunker import chunk_documents
 from src.hybrid import fuse, rewrite
@@ -50,3 +50,18 @@ def test_rerank_before_truncation():
     embedder.embed_query.return_value = np.array([[1, 0]], dtype="float32")
     r = SemanticRetriever(embedder, store, reranker=model)
     assert r.retrieve("query", top_k=1, rerank=True).results[0]["text"] == "second"
+
+
+def test_ordinal_and_typo_recovery():
+    from src.hybrid import BM25, canonical_query, rewrite
+
+    chunks = [
+        {"chunk_id": f"pad{i}", "document_id": "d", "source": "a", "page": 1, "text": "Law general overview text."}
+        for i in range(10)
+    ]
+    chunks.append({"chunk_id": "target1", "document_id": "d", "source": "a", "page": 2, "text": "Law 1: Never outshine the master."})
+    bm25 = BM25(chunks)
+    assert canonical_query("what ia the first low", postings=bm25.postings) == "1 law"
+    assert "1" in rewrite("what is the first law", postings=bm25.postings).split()
+    top_ids = [chunks[i]["chunk_id"] for i, _ in bm25.search("1 law", 3)]
+    assert top_ids[0] == "target1"
