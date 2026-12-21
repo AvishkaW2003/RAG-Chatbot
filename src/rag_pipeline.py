@@ -180,6 +180,7 @@ class RAGPipeline:
         strategy: Literal["tokens", "words"] | None = None,
         save_to_disk: bool = True,
         skip_duplicates: bool = True,
+        ocr_language: str = '', tables: bool = False,
     ) -> dict[str, Any]:
         """
         Execute the full Document Indexing Pipeline:
@@ -191,7 +192,7 @@ class RAGPipeline:
         eff_overlap = chunk_overlap if chunk_overlap is not None else self.config.chunk_overlap
         eff_strategy = strategy or self.config.chunking_strategy
 
-        ingestion_report: IngestionReport = load_pdfs(sources)
+        ingestion_report: IngestionReport = load_pdfs(sources, ocr_language=ocr_language, tables=tables)
         cleaned_records = preprocess_documents(ingestion_report.records)
         chunks = chunk_documents(
             records=cleaned_records,
