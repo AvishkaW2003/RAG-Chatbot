@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, Iterator, Literal, Sequence
 
 from config import AppConfig, get_config
-from src.answering import GUIDANCE, PAGE, classify, contextualize, document_scope, evidence_warnings, excerpts
+from src.answering import GUIDANCE, PAGE, classify, contextualize, contents_entry, document_scope, evidence_warnings, excerpts
 from src.prompt_builder import SYSTEM_GROUNDING_INSTRUCTIONS
 from src.chunker import chunk_documents
 from src.document_loader import IngestionReport, load_pdfs
@@ -282,8 +282,17 @@ class RAGPipeline:
         if not scoped:
             return RetrievalResult(query=question, mode=mode), None, "I couldn't find that PDF. Check its filename or upload it first."
         threshold = self.retriever.default_similarity_threshold if similarity_threshold is None else similarity_threshold
-        broad = mode in ("summary", "comparison", "list", "page")
-        if broad and threshold <= 1:
+        broad = mode in ("summary", "comparison", "page") or (mode == "list" and len(scoped) <= 25)
+        entry = contents_entry(question, scoped) if not broad and threshold <= 1 else None
+        if entry:
+            question, passage = entry
+            mode = "contents"
+            conversation_history = None
+            deduped_chunks = [passage]
+            retrieval_result = RetrievalResult(query=question, mode=mode, results=deduped_chunks,
+                                               total_candidates_searched=len(scoped),
+                                               retrieval_time=time.perf_counter() - start)
+        elif broad and threshold <= 1:
             retrieval_result = RetrievalResult(query=question, mode=mode)
             if mode == "page":
                 page = int(PAGE.search(question)[1])
@@ -299,15 +308,52 @@ class RAGPipeline:
             retrieval_result.retrieval_time = time.perf_counter() - start
         else:
             restrict = len(scoped) < self.vector_store.size
+            eff_top_k = max(top_k or self.config.top_k, 20) if mode == "list" else top_k
             retrieval_result = self.retriever.retrieve(
-                query=retrieval_query, top_k=top_k,
-                document_ids={c["document_id"] for c in scoped} if restrict else None, similarity_threshold=similarity_threshold,
+                query=retrieval_query, top_k=eff_top_k,
+                document_ids={c["document_id"] for c in scoped} if restrict else None,
+                similarity_threshold=similarity_threshold,
                 use_hybrid=use_hybrid, rerank=rerank,
             )
             retrieval_result.mode = mode
             if not retrieval_result.has_results:
                 return retrieval_result, None, INSUFFICIENT_CONTEXT_RESPONSE
             deduped_chunks = _deduplicate_chunks(retrieval_result.results)
+            if mode == "list":
+                # Walk contiguous neighbors around list-dense hits (e.g., multi-page TOC/Index)
+                # so long numbered lists spanning adjacent chunks are complete.
+                pos_by_id = {c.get("chunk_id"): idx for idx, c in enumerate(self.vector_store.chunks)}
+                list_item_re = re.compile(
+                    r"(?im)^(?:law|rule|chapter|section|part|step|item|\d+[.):]|\*|-|•)\b"
+                )
+                dense_list_hits = [
+                    h for h in deduped_chunks
+                    if len(list_item_re.findall(h.get("text", ""))) >= 3
+                ]
+                anchors = dense_list_hits[:6] if dense_list_hits else deduped_chunks[:4]
+                expanded_pool = list(dense_list_hits)
+                for hit in anchors:
+                    idx = pos_by_id.get(hit.get("chunk_id"))
+                    if idx is None:
+                        continue
+                    doc_id = hit.get("document_id")
+                    for step in (-1, 1):
+                        for dist in range(1, 8):
+                            nb_idx = idx + step * dist
+                            if not (0 <= nb_idx < len(self.vector_store.chunks)):
+                                break
+                            nb = self.vector_store.chunks[nb_idx]
+                            if nb.get("document_id") != doc_id:
+                                break
+                            item_cnt = len(list_item_re.findall(nb.get("text", "")))
+                            if dist <= 2 or item_cnt >= 2:
+                                expanded_pool.append(dict(nb, score=hit.get("score", 0.0)))
+                            if item_cnt < 2 and dist >= 2:
+                                break
+                expanded_pool.extend(deduped_chunks)
+                deduped_chunks = _deduplicate_chunks(expanded_pool)[:30]
+                # Present large-document list chunks in natural document order.
+                deduped_chunks.sort(key=lambda c: (str(c.get("source", "")), int(c.get("page", 0)), int(c.get("chunk_position", 0))))
 
         guidance = GUIDANCE[mode] + " Use history only to interpret the question. Cite each factual sentence."
         if mode == "followup":
@@ -426,6 +472,8 @@ class RAGPipeline:
 
         eff_temp = self.config.temperature if temperature is None else float(temperature)
         eff_max_tokens = self.config.max_tokens if max_tokens is None else int(max_tokens)
+        if retrieval_result.mode in ("list", "summary", "comparison") and max_tokens is None:
+            eff_max_tokens = max(eff_max_tokens, 2048)
 
         gen_start = time.perf_counter()
         try:
@@ -512,6 +560,8 @@ class RAGPipeline:
 
         eff_temp = self.config.temperature if temperature is None else float(temperature)
         eff_max_tokens = self.config.max_tokens if max_tokens is None else int(max_tokens)
+        if retrieval_result.mode in ("list", "summary", "comparison") and max_tokens is None:
+            eff_max_tokens = max(eff_max_tokens, 2048)
 
         def _token_iter() -> Iterator[str]:
             tokens: list[str] = []
