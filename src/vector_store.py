@@ -193,6 +193,21 @@ class FaissVectorStore:
             results.sort(key=lambda item: item["score"], reverse=True)
             return results
 
+    def remove_document(self, document_id: str) -> int:
+        '''Reuse the stored vectors and preserve their alignment with chunks.'''
+        with self._lock:
+            keep = [i for i, c in enumerate(self.chunks) if c["document_id"] != document_id]
+            count = len(self.chunks) - len(keep)
+            if count:
+                if keep:
+                    vectors = np.stack([self.index.reconstruct(i) for i in keep])
+                    self.rebuild([self.chunks[i] for i in keep], vectors)
+                    if self.index_path and self.metadata_path:
+                        self.save()
+                else:
+                    self.clear()
+            return count
+
     def rebuild(self, chunks: Sequence[dict[str, Any]], embeddings: np.ndarray) -> dict[str, int]:
         """Clear the current index and rebuild it cleanly from scratch."""
         with self._lock:
