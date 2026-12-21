@@ -133,7 +133,7 @@ def render_source_citations(turn: int, message: dict[str, Any]) -> None:
             is_cited = sid in cited_ids
             badge = "✅ CITED" if is_cited else "Retrieved"
             similarity = (f"| **Similarity:** `{src.get('score', 0.0):.4f}` "
-                          if message.get("question_type") not in ("comparison", "summary", "list", "page") else "")
+                          if message.get("question_type") not in ("comparison", "summary", "list", "page", "contents") else "")
             st.markdown(
                 f"**[{sid}] {badge}** — `{src.get('source', 'unknown')}` "
                 f"| **Page:** {src.get('page', '?')} "
