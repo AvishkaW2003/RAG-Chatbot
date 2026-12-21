@@ -7,6 +7,7 @@ Run with:
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import time
@@ -23,6 +24,44 @@ if str(PROJECT_ROOT) not in sys.path:
 from config import configure_logging, get_config
 from src.embeddings import EmbeddingGenerator, load_embedding_model
 from src.rag_pipeline import RAGPipeline
+from src.document_loader import compute_document_id
+from src.workspace import preview, save_chat
+
+CHAT = PROJECT_ROOT / "storage/chat.json"
+
+
+@st.dialog("Source page")
+def show_page(source):
+    st.text(f"{source['source']} | Page {source['page']}")
+    raw = st.session_state.pdfs.get(source["document_id"])
+    if raw:
+        try:
+            png, highlighted = preview(raw, source["page"], source["text"])
+            if not highlighted:
+                st.caption("No matching text layer. See the passage below.")
+            st.image(png)
+        except Exception as exc:
+            st.warning(f"Page preview unavailable: {exc}")
+    else:
+        st.info("Attach the original PDF in the sidebar to preview this page.")
+    st.text(source["text"])
+
+
+def evaluation_panel():
+    with st.expander("Evaluation results"):
+        report = PROJECT_ROOT / "evaluation/results.json"
+        if not report.exists():
+            st.caption("Run RAGEvaluator with output_path='evaluation/results.json' to see benchmark scores.")
+            return
+        try:
+            data = json.loads(report.read_text(encoding="utf8"))
+            st.caption("Saved benchmark report. Results may refer to an earlier index.")
+            for section in ("retrieval_metrics", "generation_metrics", "latency_metrics"):
+                if data.get(section):
+                    st.write(section.replace("_", " ").title())
+                    st.table([data[section]])
+        except (ValueError, OSError, AttributeError) as exc:
+            st.warning(f"Cannot read evaluation report: {exc}")
 
 configure_logging()
 
@@ -61,7 +100,7 @@ def init_session_state() -> None:
         st.session_state.last_ingestion_report = None
 
 
-def render_source_citations(message: dict[str, Any]) -> None:
+def render_source_citations(turn: int, message: dict[str, Any]) -> None:
     """Render cited and retrieved passages with metadata and similarity scores."""
     sources = message.get("sources") or []
     cited_ids = set(message.get("cited_source_ids") or [])
@@ -79,6 +118,12 @@ def render_source_citations(message: dict[str, Any]) -> None:
     if not sources:
         return
 
+    for source in sources:
+        sid = source["source_id"]
+        if sid in cited_ids and st.button(
+            f"[{sid}] {source['source']} | p. {source['page']}", key=f"cite-{turn}-{sid}"
+        ):
+            show_page(source)
     cited_label = (
         f"Cited: {', '.join(sorted(cited_ids))}" if cited_ids else "Retrieved passages"
     )
@@ -117,12 +162,20 @@ def main() -> None:
             help="Upload one or more text-based PDFs to index locally.",
         )
 
+        st.session_state.pdfs = {}
         if uploaded_files:
+            for upload in uploaded_files:
+                raw = upload.getvalue()
+                doc_id = compute_document_id(raw, Path(upload.name).name)
+                st.session_state.pdfs[doc_id] = raw
             st.caption(f"Staged files ({len(uploaded_files)}):")
             for uf in uploaded_files:
                 size_kb = len(uf.getvalue()) / 1024.0
                 st.text(f"• {uf.name} ({size_kb:.1f} KB)")
 
+        tables = st.checkbox("Extract table rows")
+        ocr = st.checkbox("OCR pages without text", help="Requires local Tesseract language data.")
+        language = st.text_input("OCR languages", "eng") if ocr else ""
         process_clicked = st.button(
             "🚀 Process Documents",
             type="primary",
@@ -194,7 +247,7 @@ def main() -> None:
             try:
                 progress.progress(20, text="Extracting text and preprocessing PDFs...")
                 stats = pipeline.index_pdfs(
-                    sources=uploaded_files,
+                    sources=uploaded_files, tables=tables, ocr_language=language.strip(),
                     chunk_size=chunk_size,
                     chunk_overlap=chunk_overlap,
                     strategy=chunk_strategy,
@@ -229,6 +282,7 @@ def main() -> None:
             with col_c1:
                 if st.button("Confirm Clear", type="primary", use_container_width=True):
                     pipeline.clear_knowledge_base()
+                    st.session_state.pdfs.clear()
                     st.session_state.last_ingestion_report = None
                     st.session_state.confirm_clear_kb = False
                     st.success("Knowledge base cleared.")
@@ -310,28 +364,45 @@ def main() -> None:
 
         st.divider()
         st.subheader("🩺 System Status")
-        llm_ok, llm_msg = pipeline.generator.health_check()
+        health = st.session_state.get("health")
+        if not health or health[0] is not pipeline.generator or time.monotonic() - health[1] > 30:
+            health = (pipeline.generator, time.monotonic(), pipeline.generator.health_check())
+            st.session_state.health = health
+        llm_ok, llm_msg = health[2]
         if llm_ok:
             st.success(llm_msg)
         else:
             st.warning(llm_msg)
 
         store_stats = pipeline.vector_store.get_stats()
-        if store_stats["unique_sources"]:
-            st.caption("Indexed documents:")
-            for src_name in store_stats["unique_sources"]:
-                st.text(f"✓ {src_name}")
-        else:
-            st.caption("No documents indexed yet.")
+        docs = {c["document_id"]: c["source"] for c in pipeline.vector_store.chunks}
+        if docs:
+            selected = st.selectbox("Indexed PDF", list(docs),
+                                    format_func=lambda d: f"{docs[d]} ({d[-6:]})")
+            if st.checkbox("Remove selected PDF from search", key=f"remove-{selected}"):
+                st.caption("Saved conversations retain quoted passages.")
+                if st.button("Confirm removal"):
+                    pipeline.vector_store.remove_document(selected)
+                    st.session_state.pdfs.pop(selected, None)
+                    st.session_state.last_ingestion_report = None
+                    st.rerun()
 
-    # -------------------------------------------------------------------------
-    # Main Area: Title, Statistics Dashboard & Chat Interface
-    # -------------------------------------------------------------------------
-    st.title("📚 PDF Question Answering Chatbot (RAG)")
-    st.caption(
-        "From-scratch Retrieval-Augmented Generation using PyPDF, all-MiniLM-L6-v2, "
-        "FAISS IndexFlatIP, and Gemini / Ollama / OpenAI."
-    )
+        st.subheader("Conversation")
+        persist = st.toggle("Save chat on this computer", help="One shared plaintext file, including passages. Use only on a private installation.")
+        if CHAT.exists():
+            if st.button("Restore saved chat"):
+                st.session_state.chat_history = json.loads(CHAT.read_text(encoding="utf8"))
+                st.rerun()
+            if st.button("Delete saved chat"):
+                save_chat(CHAT, [])
+                st.rerun()
+        if persist and st.button("Save current conversation"):
+            save_chat(CHAT, st.session_state.chat_history)
+            st.rerun()
+
+    st.title("PDF workspace")
+    st.caption("Ask across your library or open a citation to inspect the original page.")
+    evaluation_panel()
 
     # Statistics Dashboard
     store_stats = pipeline.vector_store.get_stats()
@@ -362,12 +433,14 @@ def main() -> None:
     with col_hdr2:
         if st.button("🧹 Clear Chat", use_container_width=True):
             st.session_state.chat_history = []
+            if persist:
+                save_chat(CHAT, [])
             st.rerun()
 
     st.divider()
 
     # Render conversation history
-    for msg in st.session_state.chat_history:
+    for turn, msg in enumerate(st.session_state.chat_history):
         with st.chat_message(msg["role"]):
             st.markdown(msg["content"])
             if msg["role"] == "assistant":
@@ -378,10 +451,18 @@ def main() -> None:
                         f"Generation: {t['generation_time']:.2f}s | "
                         f"Total: {t['total_time']:.2f}s"
                     )
-                render_source_citations(msg)
+                render_source_citations(turn, msg)
 
     # Chat input
-    user_question = st.chat_input("Ask a question about your uploaded PDFs...")
+    suggestion = None
+    if not st.session_state.chat_history and docs:
+        prompts = ["Summarize all documents.", "What are the key findings?"]
+        if len(docs) > 1:
+            prompts.append("Compare the documents.")
+        for col, prompt in zip(st.columns(len(prompts)), prompts):
+            if col.button(prompt, use_container_width=True):
+                suggestion = prompt
+    user_question = suggestion or st.chat_input("Ask a question about your uploaded PDFs...")
     if user_question:
         st.session_state.chat_history.append({"role": "user", "content": user_question})
         with st.chat_message("user"):
@@ -428,8 +509,9 @@ def main() -> None:
                 "invalid_citations": result_holder.get("invalid_citations", []),
                 "timing": timing,
             }
-            render_source_citations(assistant_record)
             st.session_state.chat_history.append(assistant_record)
+            if persist:
+                save_chat(CHAT, st.session_state.chat_history)
             st.rerun()
 
 
