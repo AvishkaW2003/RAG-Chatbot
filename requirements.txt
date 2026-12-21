@@ -1,0 +1,30 @@
+# Core Numerical & Vector Search
+numpy>=1.26.0,<3.0.0
+faiss-cpu>=1.8.0
+
+# PDF Processing
+pypdf>=5.0.0
+
+# Embeddings & Deep Learning
+sentence-transformers>=3.0.0
+transformers>=4.44.0
+torch>=2.2.0
+
+# LLM Clients & HTTP
+requests>=2.31.0
+openai>=1.40.0
+
+# Frontend UI
+streamlit>=1.38.0
+
+# Configuration & Environment
+python-dotenv>=1.0.1
+
+# Learning & Visualization (Jupyter Notebook)
+jupyter>=1.0.0
+ipykernel>=6.29.0
+scikit-learn>=1.4.0
+matplotlib>=3.8.0
+
+# Testing
+pytest>=8.0.0

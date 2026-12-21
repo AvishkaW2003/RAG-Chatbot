@@ -1,0 +1,428 @@
+"""
+Streamlit frontend for the PDF Question Answering Chatbot (RAG).
+
+Run with:
+    streamlit run app.py
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import streamlit as st
+
+# Ensure project root is importable regardless of working directory
+PROJECT_ROOT = Path(__file__).resolve().parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from config import configure_logging, get_config
+from src.embeddings import EmbeddingGenerator, load_embedding_model
+from src.rag_pipeline import RAGPipeline
+
+configure_logging()
+
+st.set_page_config(
+    page_title="PDF RAG Chatbot",
+    page_icon="📚",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+
+@st.cache_resource(show_spinner="Loading sentence embedding model (all-MiniLM-L6-v2)...")
+def get_cached_embedder(model_name: str) -> EmbeddingGenerator:
+    """Cache the SentenceTransformer model once per Streamlit server process."""
+    model = load_embedding_model(model_name)
+    return EmbeddingGenerator(model_name=model_name, model=model)
+
+
+def init_session_state() -> None:
+    """Initialize Streamlit session state keys cleanly."""
+    cfg = get_config()
+    if "pipeline" not in st.session_state:
+        embedder = get_cached_embedder(cfg.embedding_model_name)
+        st.session_state.pipeline = RAGPipeline(
+            config=cfg,
+            embedder=embedder,
+            auto_load_storage=True,
+        )
+    if "chat_history" not in st.session_state:
+        st.session_state.chat_history = []
+    if "latencies" not in st.session_state:
+        st.session_state.latencies = []
+    if "confirm_clear_kb" not in st.session_state:
+        st.session_state.confirm_clear_kb = False
+    if "last_ingestion_report" not in st.session_state:
+        st.session_state.last_ingestion_report = None
+
+
+def render_source_citations(message: dict[str, Any]) -> None:
+    """Render cited and retrieved passages with metadata and similarity scores."""
+    sources = message.get("sources") or []
+    cited_ids = set(message.get("cited_source_ids") or [])
+    invalid_citations = message.get("invalid_citations") or []
+
+    if invalid_citations:
+        st.warning(
+            f"Citation validation flagged unverified identifier(s): {', '.join(invalid_citations)}"
+        )
+
+    if not sources:
+        return
+
+    cited_label = (
+        f"Cited: {', '.join(sorted(cited_ids))}" if cited_ids else "Retrieved passages"
+    )
+    with st.expander(f"Sources & Retrieved Passages ({len(sources)} chunks | {cited_label})"):
+        for src in sources:
+            sid = src.get("source_id", "?")
+            is_cited = sid in cited_ids
+            badge = "✅ CITED" if is_cited else "Retrieved"
+            st.markdown(
+                f"**[{sid}] {badge}** — `{src.get('source', 'unknown')}` "
+                f"| **Page:** {src.get('page', '?')} "
+                f"| **Similarity:** `{src.get('score', 0.0):.4f}` "
+                f"| **Chunk ID:** `{src.get('chunk_id', '')}`"
+            )
+            st.caption(src.get("text", ""))
+            st.divider()
+
+
+def main() -> None:
+    cfg = get_config()
+    init_session_state()
+    pipeline: RAGPipeline = st.session_state.pipeline
+
+    # -------------------------------------------------------------------------
+    # Sidebar: Document Upload, Indexing, Parameters & System Status
+    # -------------------------------------------------------------------------
+    with st.sidebar:
+        st.header("📄 Knowledge Base")
+
+        uploaded_files = st.file_uploader(
+            "Upload PDF documents",
+            type=["pdf"],
+            accept_multiple_files=True,
+            help="Upload one or more text-based PDFs to index locally.",
+        )
+
+        if uploaded_files:
+            st.caption(f"Staged files ({len(uploaded_files)}):")
+            for uf in uploaded_files:
+                size_kb = len(uf.getvalue()) / 1024.0
+                st.text(f"• {uf.name} ({size_kb:.1f} KB)")
+
+        process_clicked = st.button(
+            "🚀 Process Documents",
+            type="primary",
+            use_container_width=True,
+            disabled=not uploaded_files,
+        )
+
+        st.subheader("⚙️ Chunking & Retrieval")
+        chunk_strategy = st.selectbox(
+            "Chunking strategy",
+            options=["tokens", "words"],
+            index=0 if cfg.chunking_strategy == "tokens" else 1,
+        )
+        max_chunk = 254 if chunk_strategy == "tokens" else 1000
+        chunk_size = st.slider(
+            "Chunk size",
+            min_value=50,
+            max_value=max_chunk,
+            value=min(cfg.chunk_size, max_chunk),
+            step=10,
+            help="all-MiniLM-L6-v2 supports up to 256 tokens (254 content tokens).",
+        )
+        chunk_overlap = st.slider(
+            "Chunk overlap",
+            min_value=0,
+            max_value=max(0, chunk_size - 10),
+            value=min(cfg.chunk_overlap, max(0, chunk_size - 10)),
+            step=5,
+        )
+        top_k = st.slider(
+            "Top-K retrieved chunks",
+            min_value=1,
+            max_value=15,
+            value=cfg.top_k,
+        )
+        similarity_threshold = st.slider(
+            "Similarity threshold",
+            min_value=-0.20,
+            max_value=0.90,
+            value=float(cfg.similarity_threshold),
+            step=0.05,
+            help=(
+                "Dense search cutoff. Hybrid search can also admit close keyword matches. "
+                "Recommended: 0.10–0.30 for all-MiniLM-L6-v2 (values above 0.60 reject most valid matches)."
+            ),
+        )
+        if similarity_threshold > 0.60:
+            st.warning("Threshold > 0.60 is very strict and may filter out valid answers.")
+        use_hybrid = st.checkbox(
+            "Hybrid search (FAISS + BM25)",
+            value=True,
+            help="Combines semantic and expanded keyword searches using reciprocal rank fusion.",
+        )
+
+        rerank = st.checkbox(
+            "Cross-encoder reranking", value=False,
+            help="Compare each candidate with your question using a local MiniLM model. Adds latency.",
+        )
+        if rerank:
+            from src.hybrid import load_reranker
+            try:
+                load_reranker()
+            except (OSError, RuntimeError, ValueError, ImportError):
+                st.warning("Reranker unavailable. Using normal search. See README for model setup.")
+                rerank = False
+
+        if process_clicked and uploaded_files:
+            progress = st.progress(0, text="Starting PDF ingestion...")
+            try:
+                progress.progress(20, text="Extracting text and preprocessing PDFs...")
+                stats = pipeline.index_pdfs(
+                    sources=uploaded_files,
+                    chunk_size=chunk_size,
+                    chunk_overlap=chunk_overlap,
+                    strategy=chunk_strategy,
+                    save_to_disk=True,
+                    skip_duplicates=True,
+                )
+                progress.progress(100, text="Indexing complete!")
+                st.session_state.last_ingestion_report = stats
+
+                ing = stats["ingestion"]
+                if ing["scanned_files_detected"] > 0:
+                    st.warning(
+                        f"{ing['scanned_files_detected']} file(s) appear to be scanned and may require OCR."
+                    )
+                if ing["failed_files"] > 0:
+                    st.error(f"{ing['failed_files']} file(s) failed to load (encrypted or corrupted).")
+                st.success(
+                    f"Added {stats['chunks_added']} chunks "
+                    f"(skipped {stats['duplicates_skipped']} duplicates) in {stats['indexing_time']}s."
+                )
+            except Exception as exc:
+                st.error(f"Indexing failed: {exc}")
+
+        # Clear Knowledge Base with confirmation
+        if not st.session_state.confirm_clear_kb:
+            if st.button("🗑️ Clear Knowledge Base", use_container_width=True):
+                st.session_state.confirm_clear_kb = True
+                st.rerun()
+        else:
+            st.warning("Are you sure you want to delete all indexed chunks and FAISS files?")
+            col_c1, col_c2 = st.columns(2)
+            with col_c1:
+                if st.button("Confirm Clear", type="primary", use_container_width=True):
+                    pipeline.clear_knowledge_base()
+                    st.session_state.last_ingestion_report = None
+                    st.session_state.confirm_clear_kb = False
+                    st.success("Knowledge base cleared.")
+                    st.rerun()
+            with col_c2:
+                if st.button("Cancel", use_container_width=True):
+                    st.session_state.confirm_clear_kb = False
+                    st.rerun()
+
+        st.divider()
+        st.subheader("🤖 LLM Configuration")
+        provider_options = ["gemini", "ollama", "openai"]
+        default_provider_idx = (
+            provider_options.index(cfg.llm_provider)
+            if cfg.llm_provider in provider_options
+            else 0
+        )
+        provider = st.selectbox(
+            "LLM Provider",
+            options=provider_options,
+            index=default_provider_idx,
+        )
+        default_model = (
+            cfg.gemini_model
+            if provider == "gemini"
+            else (cfg.ollama_model if provider == "ollama" else cfg.openai_model)
+        )
+        model_name = st.text_input(
+            "Model Name",
+            value=default_model,
+            key=f"model_name_{provider}",
+        )
+        temperature = st.slider(
+            "Temperature",
+            min_value=0.0,
+            max_value=1.0,
+            value=float(cfg.temperature),
+            step=0.05,
+        )
+
+        session_api_key: str | None = None
+        if provider == "gemini":
+            st.info(
+                "Cloud mode: Retrieved document passages will be sent to Google Gemini API. "
+                "Uses `GEMINI_API_KEY` from `.env` or the field below."
+            )
+            if not cfg.gemini_api_key:
+                entered_key = st.text_input(
+                    "Gemini API Key (free tier, session only)",
+                    type="password",
+                    key="gemini_session_api_key",
+                    help="Get a free key at https://aistudio.google.com/apikey",
+                )
+                session_api_key = entered_key.strip() or None
+        elif provider == "openai":
+            st.info(
+                "Cloud mode: Retrieved document passages will be sent to OpenAI API. "
+                "Requires `OPENAI_API_KEY` in environment."
+            )
+            if not cfg.openai_api_key:
+                entered_key = st.text_input(
+                    "OpenAI API Key (session only)",
+                    type="password",
+                    key="openai_session_api_key",
+                )
+                session_api_key = entered_key.strip() or None
+
+        current_explicit_key = getattr(pipeline.generator, "_explicit_api_key", None)
+        if (
+            getattr(pipeline.generator, "provider_name", None) != provider
+            or getattr(pipeline.generator, "model", None) != model_name
+            or (provider in {"gemini", "openai"} and current_explicit_key != session_api_key)
+        ):
+            pipeline.set_generator(
+                provider=provider,
+                model=model_name,
+                api_key=session_api_key,
+            )
+
+        st.divider()
+        st.subheader("🩺 System Status")
+        llm_ok, llm_msg = pipeline.generator.health_check()
+        if llm_ok:
+            st.success(llm_msg)
+        else:
+            st.warning(llm_msg)
+
+        store_stats = pipeline.vector_store.get_stats()
+        if store_stats["unique_sources"]:
+            st.caption("Indexed documents:")
+            for src_name in store_stats["unique_sources"]:
+                st.text(f"✓ {src_name}")
+        else:
+            st.caption("No documents indexed yet.")
+
+    # -------------------------------------------------------------------------
+    # Main Area: Title, Statistics Dashboard & Chat Interface
+    # -------------------------------------------------------------------------
+    st.title("📚 PDF Question Answering Chatbot (RAG)")
+    st.caption(
+        "From-scratch Retrieval-Augmented Generation using PyPDF, all-MiniLM-L6-v2, "
+        "FAISS IndexFlatIP, and Gemini / Ollama / OpenAI."
+    )
+
+    # Statistics Dashboard
+    store_stats = pipeline.vector_store.get_stats()
+    last_lat = st.session_state.latencies[-1] if st.session_state.latencies else {}
+    ing_summary = (
+        st.session_state.last_ingestion_report.get("ingestion", {})
+        if st.session_state.last_ingestion_report
+        else {}
+    )
+    total_pages_display = ing_summary.get("total_pages", store_stats["unique_pages_indexed"])
+
+    m1, m2, m3, m4, m5, m6, m7 = st.columns(7)
+    m1.metric("Documents", store_stats["unique_documents"])
+    m2.metric("PDF Pages", total_pages_display)
+    m3.metric("Chunks", store_stats["total_chunks"])
+    m4.metric("Embeddings", store_stats["total_vectors"])
+    m5.metric("Dimensions", store_stats["dimension"])
+    m6.metric(
+        "Retrieval",
+        f"{last_lat.get('retrieval_time', 0.0):.3f}s" if last_lat else "—",
+    )
+    m7.metric(
+        "Generation",
+        f"{last_lat.get('generation_time', 0.0):.2f}s" if last_lat else "—",
+    )
+
+    col_hdr1, col_hdr2 = st.columns([5, 1])
+    with col_hdr2:
+        if st.button("🧹 Clear Chat", use_container_width=True):
+            st.session_state.chat_history = []
+            st.rerun()
+
+    st.divider()
+
+    # Render conversation history
+    for msg in st.session_state.chat_history:
+        with st.chat_message(msg["role"]):
+            st.markdown(msg["content"])
+            if msg["role"] == "assistant":
+                if msg.get("timing"):
+                    t = msg["timing"]
+                    st.caption(
+                        f"Retrieval: {t['retrieval_time']:.3f}s | "
+                        f"Generation: {t['generation_time']:.2f}s | "
+                        f"Total: {t['total_time']:.2f}s"
+                    )
+                render_source_citations(msg)
+
+    # Chat input
+    user_question = st.chat_input("Ask a question about your uploaded PDFs...")
+    if user_question:
+        st.session_state.chat_history.append({"role": "user", "content": user_question})
+        with st.chat_message("user"):
+            st.markdown(user_question)
+
+        history_for_prompt = [
+            {"role": m["role"], "content": m["content"]}
+            for m in st.session_state.chat_history[:-1]
+        ]
+
+        with st.chat_message("assistant"):
+            with st.spinner("Searching documents and generating grounded answer..."):
+                token_stream, result_holder = pipeline.stream_ask(
+                    question=user_question,
+                    top_k=top_k,
+                    similarity_threshold=similarity_threshold,
+                    conversation_history=history_for_prompt,
+                    temperature=temperature,
+                    use_hybrid=use_hybrid,
+                    rerank=rerank,
+                )
+                answer_text = st.write_stream(token_stream)
+
+            timing = {
+                "retrieval_time": result_holder.get("retrieval_time", 0.0),
+                "generation_time": result_holder.get("generation_time", 0.0),
+                "total_time": result_holder.get("total_time", 0.0),
+            }
+            st.session_state.latencies.append(timing)
+            st.caption(
+                f"Retrieval: {timing['retrieval_time']:.3f}s | "
+                f"Generation: {timing['generation_time']:.2f}s | "
+                f"Total: {timing['total_time']:.2f}s"
+            )
+
+            assistant_record = {
+                "role": "assistant",
+                "content": str(answer_text),
+                "sources": result_holder.get("sources", []),
+                "cited_source_ids": result_holder.get("cited_source_ids", []),
+                "invalid_citations": result_holder.get("invalid_citations", []),
+                "timing": timing,
+            }
+            render_source_citations(assistant_record)
+            st.session_state.chat_history.append(assistant_record)
+            st.rerun()
+
+
+if __name__ == "__main__":
+    main()

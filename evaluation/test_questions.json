@@ -1,0 +1,29 @@
+{
+  "description": "Sample evaluation dataset demonstrating answerable and unanswerable RAG test cases. Replace or extend expected_sources and relevant_pages to match your uploaded PDFs before running evaluation.",
+  "questions": [
+    {
+      "id": "q1",
+      "question": "What are the two main pipelines in the RAG system architecture?",
+      "reference_answer": "The two main pipelines are the Document Indexing pipeline and the Question Answering pipeline.",
+      "expected_sources": ["rag_guide.pdf"],
+      "relevant_pages": [1],
+      "answerable": true
+    },
+    {
+      "id": "q2",
+      "question": "Why are embedding vectors L2-normalized before adding them to FAISS IndexFlatIP?",
+      "reference_answer": "L2-normalizing vectors to unit length makes their inner product equal to cosine similarity.",
+      "expected_sources": ["rag_guide.pdf"],
+      "relevant_pages": [2],
+      "answerable": true
+    },
+    {
+      "id": "q3",
+      "question": "What is the CEO's personal phone number?",
+      "reference_answer": "The answer could not be found in the uploaded documents.",
+      "expected_sources": [],
+      "relevant_pages": [],
+      "answerable": false
+    }
+  ]
+}
