@@ -270,3 +270,20 @@ print(report["retrieval_metrics"])
 - **OCR Integration:** Add `pytesseract` / `pdf2image` fallback for scanned PDFs.
 - **Production Stack:** Separate FastAPI backend + React frontend + Docker containerization.
 - **Advanced Evaluation & Architectures:** Integrate RAGAS, Agentic RAG (tool-calling retrieval loops), and GraphRAG (entity-relationship knowledge graphs).
+
+## Phase 2 question answering
+
+The same routing applies to chat and streaming. Try these questions with your own filenames.
+
+- "Summarize alpha.pdf" uses all passages that fit. Long inputs use representative excerpts and show a coverage notice.
+- "Compare alpha.pdf and beta.pdf" interleaves sources so the model sees both files.
+- "What is on page 2 of alpha.pdf?" restricts evidence to the indexed page.
+- "List all features" requests a cited list. Follow with "Explain the second one" to search using the previous list item.
+
+Use exact filenames to limit retrieval. Without a filename, broad requests can include all indexed PDFs.
+These requests bypass the normal Top-K cutoff and can send more text to your configured LLM provider.
+Conversation history comes from the active chat session. English patterns identify question types and list references.
+
+After generation, the app checks for uncited claims, missing numbers or acronyms, weak word overlap
+and missing comparison citations. These local checks can miss contradictions or flag paraphrases.
+Review the linked passages before relying on a claim. Streaming displays text before checks finish.

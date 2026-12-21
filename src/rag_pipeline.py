@@ -17,6 +17,8 @@ from pathlib import Path
 from typing import Any, BinaryIO, Iterator, Literal, Sequence
 
 from config import AppConfig, get_config
+from src.answering import GUIDANCE, PAGE, classify, contextualize, document_scope, evidence_warnings, excerpts
+from src.prompt_builder import SYSTEM_GROUNDING_INSTRUCTIONS
 from src.chunker import chunk_documents
 from src.document_loader import IngestionReport, load_pdfs
 from src.embeddings import EmbeddingGenerator
@@ -33,8 +35,8 @@ from src.vector_store import FaissVectorStore
 logger = logging.getLogger(__name__)
 
 INSUFFICIENT_CONTEXT_RESPONSE = (
-    "The answer could not be found in the uploaded documents based on the "
-    "available retrieved passages."
+    "I couldn't find enough information in the uploaded PDFs to confirm that. "
+    "Try naming the document or section you mean."
 )
 EMPTY_INDEX_RESPONSE = (
     "No documents are currently indexed in the knowledge base. "
@@ -54,35 +56,10 @@ _GREETING_RE = re.compile(
     re.IGNORECASE,
 )
 
-_FOLLOWUP_REF_RE = re.compile(
-    r"\b(it|its|this|that|they|them|their|those|these|elaborate|explain\s+more|more\s+details|give\s+an\s+example)\b",
-    re.IGNORECASE,
-)
-
-
-def _contextualize_retrieval_query(
-    question: str,
-    conversation_history: Sequence[dict[str, str]] | None,
-) -> str:
-    """
-    Expand pronoun-based follow-up questions with the previous user question
-    for retrieval only, while keeping the original question for LLM answering.
-    """
-    if not conversation_history or not _FOLLOWUP_REF_RE.search(question):
-        return question
-
-    prev_user_msgs = [
-        str(m.get("content", "")).strip()
-        for m in conversation_history
-        if str(m.get("role", "")).strip().lower() == "user" and str(m.get("content", "")).strip()
-    ]
-    if not prev_user_msgs:
-        return question
-
-    last_user_q = prev_user_msgs[-1]
-    if last_user_q.lower() == question.strip().lower():
-        return question
-    return f"{last_user_q} — {question.strip()}"
+def _contextualize_retrieval_query(question, conversation_history):
+    if classify(question, conversation_history, _OVERVIEW_QUERY_RE) == "followup":
+        return contextualize(question, conversation_history)
+    return question
 
 
 def _deduplicate_chunks(chunks: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -297,53 +274,48 @@ class RAGPipeline:
             )
             return RetrievalResult(query=question), None, greeting_reply
 
+        start = time.perf_counter()
+        mode = classify(question, conversation_history, _OVERVIEW_QUERY_RE)
         retrieval_query = _contextualize_retrieval_query(question, conversation_history)
-
-        retrieval_result = self.retriever.retrieve(
-            query=retrieval_query,
-            top_k=top_k,
-            similarity_threshold=similarity_threshold,
-            use_hybrid=use_hybrid,
-            rerank=rerank,
-        )
-
-        eff_threshold = (
-            self.retriever.default_similarity_threshold
-            if similarity_threshold is None
-            else float(similarity_threshold)
-        )
-        # Broad overview/summary questions ("what is this pdf about?") often have low
-        # cosine similarity to domain terms; fall back to top-K chunks unless caller
-        # passed an impossible threshold (> 1.0).
-        if (
-            not retrieval_result.has_results
-            and eff_threshold <= 1.0
-            and _OVERVIEW_QUERY_RE.search(question)
-        ):
-            logger.info("Overview query detected; retrieving top-K chunks without threshold cutoff.")
+        scoped = document_scope(question, self.vector_store.chunks)
+        if not scoped:
+            return RetrievalResult(query=question, mode=mode), None, "I couldn't find that PDF. Check its filename or upload it first."
+        threshold = self.retriever.default_similarity_threshold if similarity_threshold is None else similarity_threshold
+        broad = mode in ("summary", "comparison", "list", "page")
+        if broad and threshold <= 1:
+            retrieval_result = RetrievalResult(query=question, mode=mode)
+            if mode == "page":
+                page = int(PAGE.search(question)[1])
+                scoped = [c for c in scoped if c["page"] == page]
+                if not scoped:
+                    return retrieval_result, None, f"I couldn't find page {page} in the selected PDFs."
+            if mode == "comparison" and len({c["document_id"] for c in scoped}) < 2:
+                return retrieval_result, None, "Please provide at least two indexed PDFs for a comparison."
+            budget = 4 * (self._effective_context_window() - self.config.max_tokens - 512)
+            deduped_chunks = excerpts(scoped, budget, question, comparison=mode == "comparison")
+            retrieval_result.results = deduped_chunks
+            retrieval_result.total_candidates_searched = len(scoped)
+            retrieval_result.retrieval_time = time.perf_counter() - start
+        else:
+            restrict = len(scoped) < self.vector_store.size
             retrieval_result = self.retriever.retrieve(
-                query=retrieval_query,
-                top_k=top_k,
-                similarity_threshold=-1.0,
-                use_hybrid=use_hybrid,
-                rerank=rerank,
+                query=retrieval_query, top_k=top_k,
+                document_ids={c["document_id"] for c in scoped} if restrict else None, similarity_threshold=similarity_threshold,
+                use_hybrid=use_hybrid, rerank=rerank,
             )
+            retrieval_result.mode = mode
+            if not retrieval_result.has_results:
+                return retrieval_result, None, INSUFFICIENT_CONTEXT_RESPONSE
+            deduped_chunks = _deduplicate_chunks(retrieval_result.results)
 
-        if not retrieval_result.has_results:
-            top_score = retrieval_result.highest_score
-            if top_score is not None:
-                detail = (
-                    f"{INSUFFICIENT_CONTEXT_RESPONSE} "
-                    f"(Highest chunk similarity `{top_score:.4f}` was below threshold `{eff_threshold:.2f}`.)"
-                )
-            else:
-                detail = INSUFFICIENT_CONTEXT_RESPONSE
-            return retrieval_result, None, detail
-
-        deduped_chunks = _deduplicate_chunks(retrieval_result.results)
+        guidance = GUIDANCE[mode] + " Use history only to interpret the question. Cite each factual sentence."
+        if mode == "followup":
+            # Keep assistant-derived text in the untrusted history, never in system instructions.
+            guidance += " For ordinal references use the corresponding item from the latest list."
         built_prompt = build_rag_prompt(
             question=question,
             retrieved_chunks=deduped_chunks,
+            system_instructions=SYSTEM_GROUNDING_INSTRUCTIONS + " " + guidance,
             conversation_history=conversation_history,
             context_window_tokens=self._effective_context_window(),
             reserved_output_tokens=self.config.max_tokens,
@@ -352,6 +324,15 @@ class RAGPipeline:
         if not built_prompt.included_sources:
             return retrieval_result, None, INSUFFICIENT_CONTEXT_RESPONSE
 
+        if broad:
+            included = built_prompt.included_sources
+            if mode == "comparison" and len({c["document_id"] for c in included}) < 2:
+                return retrieval_result, None, "The PDFs won't fit together. Try comparing shorter sections."
+            if built_prompt.truncated_chunks or any(c.get("shortened") for c in deduped_chunks):
+                retrieval_result.coverage_note = (
+                    f"Context limit reached. Used excerpts from {len(included)} of {len(scoped)} passages. "
+                    "Some details may be missing."
+                )
         return retrieval_result, built_prompt, None
 
     def _finalize_result(
@@ -384,6 +365,10 @@ class RAGPipeline:
 
         return {
             "question": question,
+            "question_type": retrieval_result.mode,
+            "coverage_note": retrieval_result.coverage_note,
+            "evidence_warnings": evidence_warnings(answer, built_prompt, retrieval_result.mode)
+            if built_prompt and not error else [],
             "answer": answer,
             "sources": retrieved_sources,
             "cited_sources": cited_sources,

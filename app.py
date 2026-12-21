@@ -67,6 +67,10 @@ def render_source_citations(message: dict[str, Any]) -> None:
     cited_ids = set(message.get("cited_source_ids") or [])
     invalid_citations = message.get("invalid_citations") or []
 
+    if message.get("coverage_note"):
+        st.info(message["coverage_note"])
+    for warning in message.get("evidence_warnings", []):
+        st.warning(warning)
     if invalid_citations:
         st.warning(
             f"Citation validation flagged unverified identifier(s): {', '.join(invalid_citations)}"
@@ -83,10 +87,12 @@ def render_source_citations(message: dict[str, Any]) -> None:
             sid = src.get("source_id", "?")
             is_cited = sid in cited_ids
             badge = "✅ CITED" if is_cited else "Retrieved"
+            similarity = (f"| **Similarity:** `{src.get('score', 0.0):.4f}` "
+                          if message.get("question_type") not in ("comparison", "summary", "list", "page") else "")
             st.markdown(
                 f"**[{sid}] {badge}** — `{src.get('source', 'unknown')}` "
                 f"| **Page:** {src.get('page', '?')} "
-                f"| **Similarity:** `{src.get('score', 0.0):.4f}` "
+                f"{similarity}"
                 f"| **Chunk ID:** `{src.get('chunk_id', '')}`"
             )
             st.caption(src.get("text", ""))
@@ -416,6 +422,9 @@ def main() -> None:
                 "content": str(answer_text),
                 "sources": result_holder.get("sources", []),
                 "cited_source_ids": result_holder.get("cited_source_ids", []),
+                "question_type": result_holder.get("question_type"),
+                "coverage_note": result_holder.get("coverage_note"),
+                "evidence_warnings": result_holder.get("evidence_warnings", []),
                 "invalid_citations": result_holder.get("invalid_citations", []),
                 "timing": timing,
             }

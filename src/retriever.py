@@ -47,6 +47,8 @@ class RetrievalResult:
     total_candidates_searched: int = 0
     filtered_below_threshold: int = 0
     highest_score: float | None = None
+    mode: str = 'question'
+    coverage_note: str = ''
 
     @property
     def has_results(self) -> bool:
@@ -83,6 +85,7 @@ class SemanticRetriever:
         similarity_threshold: float | None = None,
         use_hybrid: bool | None = None,
         rerank: bool = False,
+        document_ids: set[str] | None = None,
     ) -> RetrievalResult:
         """
         Retrieve up to `top_k` relevant chunks for `query`.
@@ -120,7 +123,10 @@ class SemanticRetriever:
 
         query_vec = self.embedder.embed_query(query)
         candidate_k = min(max(k * 3, 15), self.vector_store.size) if hybrid_enabled else k
-        raw_hits = self.vector_store.search(query_vec, top_k=candidate_k)
+        pool_size = self.vector_store.size if document_ids is not None else candidate_k
+        raw_hits = self.vector_store.search(query_vec, top_k=pool_size)
+        if document_ids is not None:
+            raw_hits = [h for h in raw_hits if h["document_id"] in document_ids][:candidate_k]
         highest_score = raw_hits[0]["score"] if raw_hits else None
 
         candidates = raw_hits.copy()
@@ -130,7 +136,10 @@ class SemanticRetriever:
             if chunks is not self._indexed_chunks or len(self._bm25.lengths) != len(chunks):
                 self._bm25 = BM25(chunks)
                 self._indexed_chunks = chunks
-            sparse = self._bm25.search(rewrite(query), candidate_k)
+            sparse = self._bm25.search(rewrite(query), pool_size)
+            if document_ids is not None:
+                sparse = [(i, score) for i, score in sparse
+                          if chunks[i]["document_id"] in document_ids][:candidate_k]
             by_id = {h["chunk_id"]: h for h in raw_hits}
             keyword_ids = []
             for i, score in sparse:
