@@ -290,12 +290,33 @@ _HEADING = re.compile(
 
 
 def _section_records(records):
-    """Keep numbered, Markdown and uppercase headings with their page-local body."""
+    """
+    Keep numbered, Markdown and uppercase headings with their page-local body,
+    coalescing tiny standalone heading stubs with the next section so 1-word
+    headers do not become isolated chunks.
+    """
     for record in records:
         text = record.get("text") or ""
-        for section in _HEADING.split(text):
-            if section.strip():
-                yield dict(record, text=section.strip())
+        parts = [s.strip() for s in _HEADING.split(text) if s.strip()]
+        if not parts:
+            continue
+        merged: list[str] = []
+        pending = ""
+        for part in parts:
+            combined = f"{pending}\n{part}".strip() if pending else part
+            # Keep short single-line heading/TOC stubs attached to the following body.
+            if len(combined.splitlines()) <= 3 and len(combined.split()) <= 5 and part != parts[-1]:
+                pending = combined
+                continue
+            merged.append(combined)
+            pending = ""
+        if pending:
+            if merged:
+                merged[-1] = f"{merged[-1]}\n{pending}".strip()
+            else:
+                merged.append(pending)
+        for section in merged:
+            yield dict(record, text=section)
 
 
 def chunk_documents(
