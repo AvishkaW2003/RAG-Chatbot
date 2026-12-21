@@ -135,6 +135,7 @@ def load_pdf_from_bytes(
     raw_bytes: bytes,
     source_name: str,
     password: str | None = None,
+    ocr_language: str = '', tables: bool = False,
 ) -> tuple[list[dict[str, Any]], DocumentIngestionStatus]:
     """
     Load and extract page-level records from PDF bytes.
@@ -216,6 +217,14 @@ def load_pdf_from_bytes(
     pages_with_images_no_text = 0
     total_chars = 0
 
+    enhanced = None
+    if tables or ocr_language:
+        import pymupdf
+        from src.workspace import enrich_page
+        enhanced = pymupdf.open(stream=raw_bytes, filetype="pdf")
+        if enhanced.needs_pass:
+            enhanced.authenticate(password or "")
+
     for page_index, page in enumerate(reader.pages, start=1):
         try:
             text = page.extract_text() or ""
@@ -223,6 +232,12 @@ def load_pdf_from_bytes(
             logger.warning("Error extracting page %d of '%s': %s", page_index, source_name, exc)
             text = ""
 
+        if enhanced is not None:
+            try:
+                text = enrich_page(enhanced[page_index - 1], text, ocr_language, tables)
+            except Exception as exc:
+                enhanced.close()
+                raise RuntimeError(f"PDF extraction failed on {source_name}, page {page_index}: {exc}") from exc
         stripped_len = len(text.strip())
         if stripped_len == 0:
             empty_pages += 1
@@ -246,6 +261,9 @@ def load_pdf_from_bytes(
                 },
             }
         )
+
+    if enhanced is not None:
+        enhanced.close()
 
     likely_scanned = (
         len(records) == 0 and total_pages > 0
@@ -279,7 +297,7 @@ def load_pdf_from_bytes(
     return records, status
 
 
-def load_pdf_file(file_path: str | Path, password: str | None = None) -> tuple[list[dict[str, Any]], DocumentIngestionStatus]:
+def load_pdf_file(file_path: str | Path, password: str | None = None, ocr_language='', tables=False) -> tuple[list[dict[str, Any]], DocumentIngestionStatus]:
     """Load a single PDF from a filesystem path."""
     path = Path(file_path)
     if not path.exists() or not path.is_file():
@@ -292,12 +310,13 @@ def load_pdf_file(file_path: str | Path, password: str | None = None) -> tuple[l
         return [], status
 
     raw_bytes = path.read_bytes()
-    return load_pdf_from_bytes(raw_bytes=raw_bytes, source_name=path.name, password=password)
+    return load_pdf_from_bytes(raw_bytes=raw_bytes, source_name=path.name, password=password, ocr_language=ocr_language, tables=tables)
 
 
 def load_pdfs(
     sources: Sequence[str | Path | BinaryIO],
     password: str | None = None,
+    ocr_language: str = '', tables: bool = False,
 ) -> IngestionReport:
     """
     Load one or multiple PDF files from file paths or binary file-like objects
@@ -314,7 +333,7 @@ def load_pdfs(
 
     for item in sources:
         if isinstance(item, (str, Path)):
-            records, status = load_pdf_file(item, password=password)
+            records, status = load_pdf_file(item, password=password, ocr_language=ocr_language, tables=tables)
         elif hasattr(item, "read"):
             name = getattr(item, "name", "uploaded.pdf")
             if hasattr(item, "seek"):
@@ -322,7 +341,7 @@ def load_pdfs(
             raw_bytes = item.read()
             if isinstance(raw_bytes, str):
                 raw_bytes = raw_bytes.encode("utf-8", errors="ignore")
-            records, status = load_pdf_from_bytes(raw_bytes=raw_bytes, source_name=Path(name).name, password=password)
+            records, status = load_pdf_from_bytes(raw_bytes=raw_bytes, source_name=Path(name).name, password=password, ocr_language=ocr_language, tables=tables)
         else:
             status = DocumentIngestionStatus(
                 document_id="invalid_input",
