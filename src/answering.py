@@ -8,6 +8,7 @@ from src.hybrid import terms
 from src.prompt_builder import extract_cited_source_ids
 
 GUIDANCE = {
+    "contents": "Give the requested numbered entry's title first, then briefly explain it.",
     "summary": "Summarize each document's purpose, major sections and conclusions. Cite each point.",
     "comparison": "Compare the named PDFs by topic. Cite each side separately. Mark missing information as unspecified.",
     "page": "Use only the requested page and identify its PDF.",
@@ -20,6 +21,49 @@ ORDINAL = re.compile(r"\b(" + "|".join(ORDINAL_WORDS) + r"|\d{1,3}(?:st|nd|rd|th
 PAGE = re.compile(r"\bpage\s*#?\s*(\d+)\b", re.I)
 
 
+def contents_entry(question, chunks):
+    """Recover an entry split across chunks of a single contents page."""
+    match = re.fullmatch(
+        r"\s*(?:(?:what (?:is|ia)|explain|show me|tell me about)\s+)?(?:the\s+)?"
+        rf"(?:({ORDINAL.pattern})\s+(law|low|rule|chapter|section)|"
+        r"(law|low|rule|chapter|section)\s*#?(\d{1,3}))\s*[?.!]*", question, re.I
+    )
+    if not match:
+        return None
+    ordinal, _, kind, label, digits = match.groups()
+    kind = (kind or label).lower()
+    if kind == "low":
+        kind = "law"
+    word = (ordinal or digits).lower()
+    number = ORDINAL_WORDS.index(word) + 1 if word in ORDINAL_WORDS else int(re.match(r"\d+", word)[0])
+    marker = re.compile(rf"(?im)^{kind}['’]?\s+(\d+)\s+page\s+\S+[ \t]*$")
+    entries = {}
+    for i, chunk in enumerate(chunks):
+        for heading in marker.finditer(chunk["text"]):
+            if int(heading[1]) != number:
+                continue
+            body = chunk["text"][heading.end():]
+            for neighbor in chunks[i+1:i+4]:
+                if neighbor["document_id"] != chunk["document_id"] or neighbor["page"] != chunk["page"]:
+                    break
+                if marker.search(body):
+                    break
+                body += "\n" + neighbor["text"]
+            body = marker.split(body, maxsplit=1)[0].strip()
+            if body:
+                entries[chunk["document_id"]] = dict(chunk, text=heading[0] + "\n" + body)
+    if len(entries) == 1:
+        return f"Explain {kind} {number}.", next(iter(entries.values()))
+
+
+def _last_assistant_has_list(history) -> bool:
+    for msg in reversed(history or []):
+        if msg.get("role") == "assistant":
+            items = re.findall(r"(?m)^\s*(?:\d+[.)]|[-*•])\s+(.+)", msg.get("content", ""))
+            return len(items) >= 2
+    return False
+
+
 def classify(question, history, overview):
     q = question.lower()
     if PAGE.search(q):
@@ -28,13 +72,19 @@ def classify(question, history, overview):
         re.search(r"\b(pdfs?|documents?|files?|both|them|these|two)\b", q) or q.strip(" ?") == "what are the differences"
     ):
         return "comparison"
-    if re.search(r"\b(list|show|name|identify)\s+(?:me\s+)?(?:all|every)\b", q):
+    if re.search(
+        r"\b(list\s+(?:down|out|all|every)|(?:list|show|name|identify|enumerate)\s+(?:me\s+)?(?:all|every|\d+))\b",
+        q,
+    ):
         return "list"
     if re.search(r"\b(summari[sz]e|summary|overview)\b", q) and not re.search(r"\b(it|that|this answer)\b", q):
         return "summary"
-    if history and (ORDINAL.search(q) or re.search(
-        r"\b(it|its|that|they|them|those|these|elaborate|simplify|explain more|more details|this one)\b", q
-    )):
+    if history and (
+        (ORDINAL.search(q) and _last_assistant_has_list(history))
+        or re.search(
+            r"\b(it|its|that|they|them|those|these|elaborate|simplify|explain more|more details|this one)\b", q
+        )
+    ):
         return "followup"
     if overview.search(q) or re.search(r"\b(overview|summary|summari[sz]e|main points)\b", q):
         return "summary"
@@ -46,16 +96,19 @@ def contextualize(question, history):
     for msg in reversed(history or []):
         content = msg.get("content", "").strip()
         if msg.get("role") == "assistant" and not previous:
-            previous = re.sub(r"\[S[\d,S\s]+\]", "", content)
+            if not re.search(r"could not be found|couldn't find|not mentioned", content, re.I):
+                previous = re.sub(r"\[S[\d,S\s]+\]", "", content)
         if msg.get("role") == "user" and content and content != question:
             ordinal = ORDINAL.search(question)
-            if ordinal:
+            if ordinal and previous:
                 items = re.findall(r"(?m)^\s*(?:\d+[.)]|[-*•])\s+(.+)", previous)
                 word = ordinal[0].lower()
                 index = int(word[:-2]) if word[0].isdigit() else ORDINAL_WORDS.index(word) + 1
                 if 1 <= index <= len(items):
                     return f"{items[index-1][:240]} {question}"
-            return f"{content[:300]} {previous[:180]} {question}"
+            if re.search(r"\b(it|its|that|they|them|those|these|elaborate|simplify|explain more|more details|this one)\b", question, re.I):
+                return f"{content[:300]} {previous[:180]} {question}".strip()
+            return question
     return question
 
 
@@ -140,6 +193,12 @@ def evidence_warnings(answer, prompt, mode):
         if not plain.strip() or plain.startswith("#") or plain.rstrip().endswith(":"):
             continue
         if not ids:
+            if re.search(
+                r"could not be found|couldn't find|cannot be found|can't be found|not mentioned|insufficient|not enough information",
+                plain,
+                re.I,
+            ):
+                continue
             if len(terms(plain)) >= 2:
                 warnings.append("Some statements lack a valid citation.")
             continue
