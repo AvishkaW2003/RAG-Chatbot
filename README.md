@@ -287,3 +287,52 @@ Conversation history comes from the active chat session. English patterns identi
 After generation, the app checks for uncited claims, missing numbers or acronyms, weak word overlap
 and missing comparison citations. These local checks can miss contradictions or flag paraphrases.
 Review the linked passages before relying on a claim. Streaming displays text before checks finish.
+
+## PDF workspace
+
+Run `python -m streamlit run app.py` after installing requirements.
+Use a private single-user installation. All sessions share the index,
+report and optional chat file. Avoid simultaneous edits across tabs.
+
+- Click a citation below an answer to see its passage and page. Keep the PDF
+  attached or reattach the same original under the same name. Highlights
+  require matching text in the original PDF. OCR-only pages may lack them.
+- Enable Save chat to replace storage/chat.json in plaintext after each
+  answer. Restore saved chat loads it manually. Delete saved chat removes it.
+  Clearing chat with saving enabled also deletes that file. Removing a PDF
+  from search leaves conversation text and saved reports intact.
+- To change extraction settings, remove the selected PDF and reindex it.
+  Table extraction appends detected grid rows and may repeat native text.
+  OCR runs on pages without text. Install Tesseract language data and set
+  TESSDATA_PREFIX to its tessdata directory. Use codes like eng or eng+fra.
+- The prompt requests replies in the question language. For multilingual
+  semantic search set EMBEDDING_MODEL_NAME to
+  sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2 and build a
+  fresh index from originals. Back up storage before switching models.
+  Never mix model vectors even if dimensions match. Expansion, routing,
+  fallbacks and verification remain English-oriented.
+- Generator health checks are cached for 30 seconds per session.
+
+### Evaluation
+
+Run `python -m evaluation.dashboard evaluation/test_questions.json` with a
+dataset matching the indexed PDFs. Refresh and open Evaluation results.
+This replaces evaluation/results.json. Generation metrics are also displayed
+when present in a RAGEvaluator report.
+
+The local Pet Health Passport check ranked the target first on 8/8 questions.
+One of three unsupported questions (GPS tracking) returned a passage.
+This measures retrieval only on a small fixture.
+
+### Private Docker deployment
+
+~~~powershell
+docker build -t pdf-workspace .
+docker run --rm -p 127.0.0.1:8501:8501 -v pdf-storage:/app/storage -e OLLAMA_BASE_URL=http://host.docker.internal:11434 pdf-workspace
+~~~
+
+Open http://localhost:8501. First launch downloads model weights. Supply
+a reachable Ollama server with the configured model. The image includes
+English OCR data and excludes secrets, local indexes, PDFs and reports.
+Mount a report at /app/evaluation/results.json to display it. Keep the
+port private because the app has no per-user access controls.
