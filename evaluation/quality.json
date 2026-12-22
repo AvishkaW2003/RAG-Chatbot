@@ -1,0 +1,11 @@
+﻿[
+ {"query":"Is there weight tracking option?","page":1,"type":"direct"},
+ {"query":"Can I monitor my pet's weight?","page":1,"type":"paraphrase"},
+ {"query":"wat is weight traking","page":1,"type":"typo"},
+ {"query":"Where is the ZX42 inspection procedure?","page":2,"type":"identifier"},
+ {"query":"When are vaccination reminders sent?","page":3,"type":"fact"},
+ {"query":"How do I book a flight?","page":null,"type":"unsupported"},
+ {"query":"What are the stock prices?","page":null,"type":"unsupported"},
+ {"query":"බර පරීක්ෂා කරන්නේ කෙසේද?","page":1,"type":"multilingual"},
+ {"query":"எடை கண்காணிப்பு","page":1,"type":"multilingual"}
+]
