@@ -22,17 +22,27 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from config import configure_logging, get_config
-from src.embeddings import EmbeddingGenerator, load_embedding_model
+from src.embeddings import EmbeddingGenerator
 from src.rag_pipeline import RAGPipeline
 from src.document_loader import compute_document_id
 from src.workspace import preview, save_chat
 
-CHAT = PROJECT_ROOT / "storage/chat.json"
+from src.privacy import private_config, valid_history
+from src.snapshot import revision
+from src.vector_store import VectorStoreError
+from src.preprocessing import repair_unicode
 
 
 @st.dialog("Source page")
 def show_page(source):
     st.text(f"{source['source']} | Page {source['page']}")
+    pipeline = st.session_state.pipeline
+    if (
+        pipeline.vector_store.revision != revision(pipeline.config.chunks_metadata_path)
+        or source["document_id"] not in pipeline.vector_store.document_ids
+    ):
+        st.warning("This document is no longer available.")
+        return
     raw = st.session_state.pdfs.get(source["document_id"])
     if raw:
         try:
@@ -51,7 +61,9 @@ def evaluation_panel():
     with st.expander("Evaluation results"):
         report = PROJECT_ROOT / "evaluation/results.json"
         if not report.exists():
-            st.caption("Run RAGEvaluator with output_path='evaluation/results.json' to see benchmark scores.")
+            st.caption(
+                "Run RAGEvaluator with output_path='evaluation/results.json' to see benchmark scores."
+            )
             return
         try:
             data = json.loads(report.read_text(encoding="utf8"))
@@ -63,6 +75,7 @@ def evaluation_panel():
         except (ValueError, OSError, AttributeError) as exc:
             st.warning(f"Cannot read evaluation report: {exc}")
 
+
 configure_logging()
 
 st.set_page_config(
@@ -73,18 +86,16 @@ st.set_page_config(
 )
 
 
-@st.cache_resource(show_spinner="Loading sentence embedding model (all-MiniLM-L6-v2)...")
-def get_cached_embedder(model_name: str) -> EmbeddingGenerator:
-    """Cache the SentenceTransformer model once per Streamlit server process."""
-    model = load_embedding_model(model_name)
-    return EmbeddingGenerator(model_name=model_name, model=model)
-
-
-def init_session_state() -> None:
-    """Initialize Streamlit session state keys cleanly."""
-    cfg = get_config()
+def init_session_state(cfg) -> None:
+    current = st.session_state.get("pipeline")
+    if current and (
+        current.config.storage_dir != cfg.storage_dir
+        or current.vector_store.revision != revision(cfg.chunks_metadata_path)
+    ):
+        for key in ("pipeline", "chat_history", "latencies", "health", "pdfs", "last_ingestion_report"):
+            st.session_state.pop(key, None)
     if "pipeline" not in st.session_state:
-        embedder = get_cached_embedder(cfg.embedding_model_name)
+        embedder = EmbeddingGenerator(model_name=cfg.embedding_model_name)
         st.session_state.pipeline = RAGPipeline(
             config=cfg,
             embedder=embedder,
@@ -118,41 +129,66 @@ def render_source_citations(turn: int, message: dict[str, Any]) -> None:
     if not sources:
         return
 
-    for source in sources:
+    if len(sources) > 6:
+        choices = {s["source_id"]: s for s in sources if s["source_id"] in cited_ids}
+        if choices:
+            choice = st.selectbox("Open citation", list(choices), key=f"source-{turn}")
+            if st.button("View page", key=f"page-{turn}"):
+                show_page(choices[choice])
+    for source in sources if len(sources) <= 6 else []:
         sid = source["source_id"]
         if sid in cited_ids and st.button(
             f"[{sid}] {source['source']} | p. {source['page']}", key=f"cite-{turn}-{sid}"
         ):
             show_page(source)
-    cited_label = (
-        f"Cited: {', '.join(sorted(cited_ids))}" if cited_ids else "Retrieved passages"
-    )
+    cited_label = f"Cited: {', '.join(sorted(cited_ids))}" if cited_ids else "Retrieved passages"
     with st.expander(f"Sources & Retrieved Passages ({len(sources)} chunks | {cited_label})"):
         for src in sources:
             sid = src.get("source_id", "?")
             is_cited = sid in cited_ids
             badge = "✅ CITED" if is_cited else "Retrieved"
-            similarity = (f"| **Similarity:** `{src.get('score', 0.0):.4f}` "
-                          if message.get("question_type") not in ("comparison", "summary", "list", "page", "contents") else "")
-            st.markdown(
-                f"**[{sid}] {badge}** — `{src.get('source', 'unknown')}` "
-                f"| **Page:** {src.get('page', '?')} "
-                f"{similarity}"
-                f"| **Chunk ID:** `{src.get('chunk_id', '')}`"
+            st.text(
+                f"[{sid}] {badge} | {src['source']} | PDF page {src['page']} | {src.get('heading', '')}"
             )
-            st.caption(src.get("text", ""))
+            st.text(src.get("text", ""))
             st.divider()
 
 
 def main() -> None:
     cfg = get_config()
-    init_session_state()
+    auth = os.getenv("RAG_AUTH", "local")
+    if auth == "oidc":
+        if "is_logged_in" not in st.user:
+            st.error("Sign-in is unavailable. Configure the OIDC provider and restart the server.")
+            st.stop()
+        if not st.user.get("is_logged_in"):
+            if st.button("Sign in"):
+                st.login()
+            st.stop()
+        if not st.user.get("iss") or not st.user.get("sub"):
+            st.error("Sign-in did not supply a verified account identifier.")
+            st.stop()
+        cfg = private_config(cfg, st.user.get("iss"), st.user.get("sub"))
+        if st.sidebar.button("Sign out"):
+            st.session_state.clear()
+            st.logout()
+            st.stop()
+    elif auth != "local":
+        st.error("Unsupported authentication configuration.")
+        st.stop()
+    CHAT = cfg.storage_dir / "chat.json"
+    try:
+        init_session_state(cfg)
+    except (OSError, ValueError, VectorStoreError, TimeoutError):
+        st.error("Index unavailable. Check storage, model compatibility and the last backup.")
+        st.stop()
     pipeline: RAGPipeline = st.session_state.pipeline
 
     # -------------------------------------------------------------------------
     # Sidebar: Document Upload, Indexing, Parameters & System Status
     # -------------------------------------------------------------------------
     with st.sidebar:
+        developer = st.toggle("Developer diagnostics", value=False)
         st.header("📄 Knowledge Base")
 
         uploaded_files = st.file_uploader(
@@ -163,6 +199,11 @@ def main() -> None:
         )
 
         st.session_state.pdfs = {}
+        if uploaded_files and (
+            len(uploaded_files) > 20 or sum(u.size for u in uploaded_files) > 100 * 1024 * 1024
+        ):
+            st.error("Select at most 20 PDFs totaling at most 100 MiB.")
+            st.stop()
         if uploaded_files:
             for upload in uploaded_files:
                 raw = upload.getvalue()
@@ -173,6 +214,7 @@ def main() -> None:
                 size_kb = len(uf.getvalue()) / 1024.0
                 st.text(f"• {uf.name} ({size_kb:.1f} KB)")
 
+        layout = st.checkbox("Read layout blocks and columns")
         tables = st.checkbox("Extract table rows")
         ocr = st.checkbox("OCR pages without text", help="Requires local Tesseract language data.")
         language = st.text_input("OCR languages", "eng") if ocr else ""
@@ -231,11 +273,13 @@ def main() -> None:
         )
 
         rerank = st.checkbox(
-            "Cross-encoder reranking", value=False,
+            "Cross-encoder reranking",
+            value=False,
             help="Compare each candidate with your question using a local MiniLM model. Adds latency.",
         )
         if rerank:
             from src.hybrid import load_reranker
+
             try:
                 load_reranker()
             except (OSError, RuntimeError, ValueError, ImportError):
@@ -247,7 +291,10 @@ def main() -> None:
             try:
                 progress.progress(20, text="Extracting text and preprocessing PDFs...")
                 stats = pipeline.index_pdfs(
-                    sources=uploaded_files, tables=tables, ocr_language=language.strip(),
+                    sources=uploaded_files,
+                    tables=tables,
+                    layout=layout,
+                    ocr_language=language.strip(),
                     chunk_size=chunk_size,
                     chunk_overlap=chunk_overlap,
                     strategy=chunk_strategy,
@@ -258,6 +305,13 @@ def main() -> None:
                 st.session_state.last_ingestion_report = stats
 
                 ing = stats["ingestion"]
+                if ing["empty_pages"] or any(
+                    f["metadata"].get("failed_pages") or f["metadata"].get("corrupt_pages")
+                    for f in ing["files"]
+                ):
+                    st.warning(
+                        f"Partial extraction. Read {ing['extracted_pages']} of {ing['total_pages']} pages. Review OCR and source quality."
+                    )
                 if ing["scanned_files_detected"] > 0:
                     st.warning(
                         f"{ing['scanned_files_detected']} file(s) appear to be scanned and may require OCR."
@@ -268,8 +322,10 @@ def main() -> None:
                     f"Added {stats['chunks_added']} chunks "
                     f"(skipped {stats['duplicates_skipped']} duplicates) in {stats['indexing_time']}s."
                 )
-            except Exception as exc:
-                st.error(f"Indexing failed: {exc}")
+            except Exception:
+                st.session_state.pop("pipeline", None)
+                st.error("Indexing failed. Check file limits, OCR and storage. Refresh before retrying.")
+                st.stop()
 
         # Clear Knowledge Base with confirmation
         if not st.session_state.confirm_clear_kb:
@@ -277,11 +333,13 @@ def main() -> None:
                 st.session_state.confirm_clear_kb = True
                 st.rerun()
         else:
-            st.warning("Are you sure you want to delete all indexed chunks and FAISS files?")
+            st.warning("Clear all documents and saved chat?")
             col_c1, col_c2 = st.columns(2)
             with col_c1:
                 if st.button("Confirm Clear", type="primary", use_container_width=True):
                     pipeline.clear_knowledge_base()
+                    st.session_state.chat_history = []
+                    save_chat(CHAT, [])
                     st.session_state.pdfs.clear()
                     st.session_state.last_ingestion_report = None
                     st.session_state.confirm_clear_kb = False
@@ -296,9 +354,7 @@ def main() -> None:
         st.subheader("🤖 LLM Configuration")
         provider_options = ["gemini", "ollama", "openai"]
         default_provider_idx = (
-            provider_options.index(cfg.llm_provider)
-            if cfg.llm_provider in provider_options
-            else 0
+            provider_options.index(cfg.llm_provider) if cfg.llm_provider in provider_options else 0
         )
         provider = st.selectbox(
             "LLM Provider",
@@ -350,6 +406,11 @@ def main() -> None:
                 )
                 session_api_key = entered_key.strip() or None
 
+        pipeline.cloud_allowed = provider == "ollama" or st.checkbox(
+            "Allow this provider to receive my question, selected passages and relevant chat history",
+            key=f"allow_{provider}",
+            value=False,
+        )
         current_explicit_key = getattr(pipeline.generator, "_explicit_api_key", None)
         if (
             getattr(pipeline.generator, "provider_name", None) != provider
@@ -364,6 +425,9 @@ def main() -> None:
 
         st.divider()
         st.subheader("🩺 System Status")
+        if provider != "ollama" and st.button("Check model availability"):
+            ok, message = pipeline.generator.probe_model()
+            (st.success if ok else st.warning)(message)
         health = st.session_state.get("health")
         if not health or health[0] is not pipeline.generator or time.monotonic() - health[1] > 30:
             health = (pipeline.generator, time.monotonic(), pipeline.generator.health_check())
@@ -377,21 +441,33 @@ def main() -> None:
         store_stats = pipeline.vector_store.get_stats()
         docs = {c["document_id"]: c["source"] for c in pipeline.vector_store.chunks}
         if docs:
-            selected = st.selectbox("Indexed PDF", list(docs),
-                                    format_func=lambda d: f"{docs[d]} ({d[-6:]})")
+            selected = st.selectbox(
+                "Indexed PDF", list(docs), format_func=lambda d: f"{docs[d]} ({d[-6:]})"
+            )
             if st.checkbox("Remove selected PDF from search", key=f"remove-{selected}"):
-                st.caption("Saved conversations retain quoted passages.")
+                st.caption("Removal also deletes this workspace's saved conversation.")
                 if st.button("Confirm removal"):
                     pipeline.vector_store.remove_document(selected)
+                    st.session_state.chat_history = []
+                    save_chat(CHAT, [])
                     st.session_state.pdfs.pop(selected, None)
                     st.session_state.last_ingestion_report = None
                     st.rerun()
 
         st.subheader("Conversation")
-        persist = st.toggle("Save chat on this computer", help="One shared plaintext file, including passages. Use only on a private installation.")
+        persist = st.toggle(
+            "Save chat on this computer",
+            help="Stored as plaintext in this workspace, including passages.",
+        )
         if CHAT.exists():
             if st.button("Restore saved chat"):
-                st.session_state.chat_history = json.loads(CHAT.read_text(encoding="utf8"))
+                try:
+                    st.session_state.chat_history = valid_history(
+                        json.loads(CHAT.read_text(encoding="utf8")), set(docs)
+                    )
+                except (OSError, ValueError, TypeError, AttributeError):
+                    st.error("Saved chat could not be read.")
+                    st.stop()
                 st.rerun()
             if st.button("Delete saved chat"):
                 save_chat(CHAT, [])
@@ -402,7 +478,8 @@ def main() -> None:
 
     st.title("PDF workspace")
     st.caption("Ask across your library or open a citation to inspect the original page.")
-    evaluation_panel()
+    if auth == "local" and developer:
+        evaluation_panel()
 
     # Statistics Dashboard
     store_stats = pipeline.vector_store.get_stats()
@@ -414,20 +491,21 @@ def main() -> None:
     )
     total_pages_display = ing_summary.get("total_pages", store_stats["unique_pages_indexed"])
 
-    m1, m2, m3, m4, m5, m6, m7 = st.columns(7)
-    m1.metric("Documents", store_stats["unique_documents"])
-    m2.metric("PDF Pages", total_pages_display)
-    m3.metric("Chunks", store_stats["total_chunks"])
-    m4.metric("Embeddings", store_stats["total_vectors"])
-    m5.metric("Dimensions", store_stats["dimension"])
-    m6.metric(
-        "Retrieval",
-        f"{last_lat.get('retrieval_time', 0.0):.3f}s" if last_lat else "—",
-    )
-    m7.metric(
-        "Generation",
-        f"{last_lat.get('generation_time', 0.0):.2f}s" if last_lat else "—",
-    )
+    if developer:
+        m1, m2, m3, m4, m5, m6, m7 = st.columns(7)
+        m1.metric("Documents", store_stats["unique_documents"])
+        m2.metric("PDF Pages", total_pages_display)
+        m3.metric("Chunks", store_stats["total_chunks"])
+        m4.metric("Embeddings", store_stats["total_vectors"])
+        m5.metric("Dimensions", store_stats["dimension"])
+        m6.metric(
+            "Retrieval",
+            f"{last_lat.get('retrieval_time', 0.0):.3f}s" if last_lat else "—",
+        )
+        m7.metric(
+            "Generation",
+            f"{last_lat.get('generation_time', 0.0):.2f}s" if last_lat else "—",
+        )
 
     col_hdr1, col_hdr2 = st.columns([5, 1])
     with col_hdr2:
@@ -442,9 +520,18 @@ def main() -> None:
     # Render conversation history
     for turn, msg in enumerate(st.session_state.chat_history):
         with st.chat_message(msg["role"]):
-            st.markdown(msg["content"])
+            st.text(msg["content"].replace("**", ""))
             if msg["role"] == "assistant":
-                if msg.get("timing"):
+                if developer:
+                    with st.expander("Request diagnostics"):
+                        st.json({k: msg.get(k) for k in ("status", "route", "diagnostics", "timing")})
+                        st.json(
+                            [
+                                {k: s.get(k) for k in ("source_id", "score", "chunk_id")}
+                                for s in msg.get("sources", [])
+                            ]
+                        )
+                if developer and msg.get("timing"):
                     t = msg["timing"]
                     st.caption(
                         f"Retrieval: {t['retrieval_time']:.3f}s | "
@@ -462,14 +549,16 @@ def main() -> None:
         for col, prompt in zip(st.columns(len(prompts)), prompts):
             if col.button(prompt, use_container_width=True):
                 suggestion = prompt
-    user_question = suggestion or st.chat_input("Ask a question about your uploaded PDFs...")
+    user_question = suggestion or st.chat_input(
+        "Ask a question about your uploaded PDFs...", max_chars=4000
+    )
     if user_question:
         st.session_state.chat_history.append({"role": "user", "content": user_question})
         with st.chat_message("user"):
-            st.markdown(user_question)
+            st.text(user_question)
 
         history_for_prompt = [
-            {"role": m["role"], "content": m["content"]}
+            {k: m[k] for k in ("role", "content", "route", "identifiers") if k in m}
             for m in st.session_state.chat_history[:-1]
         ]
 
@@ -484,7 +573,13 @@ def main() -> None:
                     use_hybrid=use_hybrid,
                     rerank=rerank,
                 )
-                answer_text = st.write_stream(token_stream)
+                provisional = st.empty()
+                answer_text = ""
+                for token in token_stream:
+                    answer_text += token
+                    provisional.text("Draft pending citation checks\n" + answer_text)
+                provisional.empty()
+                answer_text = result_holder.get("answer", answer_text)
 
             timing = {
                 "retrieval_time": result_holder.get("retrieval_time", 0.0),
@@ -500,7 +595,8 @@ def main() -> None:
 
             assistant_record = {
                 "role": "assistant",
-                "content": str(answer_text),
+                "content": repair_unicode(str(answer_text)),
+                **{k: result_holder.get(k) for k in ("route", "identifiers", "diagnostics", "status")},
                 "sources": result_holder.get("sources", []),
                 "cited_source_ids": result_holder.get("cited_source_ids", []),
                 "question_type": result_holder.get("question_type"),
@@ -509,6 +605,8 @@ def main() -> None:
                 "invalid_citations": result_holder.get("invalid_citations", []),
                 "timing": timing,
             }
+            if revision(cfg.chunks_metadata_path) != pipeline.vector_store.revision:
+                st.rerun()
             st.session_state.chat_history.append(assistant_record)
             if persist:
                 save_chat(CHAT, st.session_state.chat_history)
