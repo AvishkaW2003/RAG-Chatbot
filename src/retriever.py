@@ -16,6 +16,7 @@ from __future__ import annotations
 import logging
 from src.hybrid import BM25, canonical_query, fuse, load_reranker, rerank_hits, rewrite, terms
 import time
+import numpy as np
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -24,6 +25,7 @@ from src.vector_store import FaissVectorStore
 
 logger = logging.getLogger(__name__)
 
+
 def _matches_topic(query: str, text: str) -> bool:
     """Require all topic words together, allowing short intervening phrases."""
     topic = set(terms(query))
@@ -31,10 +33,7 @@ def _matches_topic(query: str, text: str) -> bool:
         return False
     words = terms(text)
     width = len(topic) + 2
-    return any(
-        topic.issubset(words[i:i + width])
-        for i, word in enumerate(words) if word in topic
-    )
+    return any(topic.issubset(words[i : i + width]) for i, word in enumerate(words) if word in topic)
 
 
 def _is_low_info_chunk(text: str) -> bool:
@@ -59,8 +58,11 @@ class RetrievalResult:
     total_candidates_searched: int = 0
     filtered_below_threshold: int = 0
     highest_score: float | None = None
-    mode: str = 'question'
-    coverage_note: str = ''
+    mode: str = "question"
+    coverage_note: str = ""
+    route: dict = field(default_factory=dict)
+    status: str = ""
+    identifiers: list = field(default_factory=list)
 
     @property
     def has_results(self) -> bool:
@@ -80,6 +82,7 @@ class SemanticRetriever:
         default_similarity_threshold: float = 0.20,
         default_use_hybrid: bool = True,
         reranker: Any = None,
+        rrf_k: int = 60,
     ) -> None:
         self.embedder = embedder
         self.vector_store = vector_store
@@ -87,6 +90,7 @@ class SemanticRetriever:
         self.default_similarity_threshold = default_similarity_threshold
         self.default_use_hybrid = default_use_hybrid
         self.reranker = reranker
+        self.rrf_k = rrf_k
         self._indexed_chunks = None
         self._bm25 = None
 
@@ -133,12 +137,33 @@ class SemanticRetriever:
                 highest_score=None,
             )
 
+        if document_ids is not None:
+            # Restrict both the vocabulary and dense index before ranking.
+            store = self.vector_store
+            with store._lock:
+                selected = [i for i, c in enumerate(store.chunks) if c["document_id"] in document_ids]
+                if not selected:
+                    return RetrievalResult(query=query)
+                if len(selected) != store.size:
+                    key = (id(store.chunks), store.size, frozenset(document_ids))
+                    if getattr(self, "_scope_key", None) != key:
+                        view = FaissVectorStore(store.dimension)
+                        view.add_chunks(
+                            [store.chunks[i] for i in selected],
+                            np.stack([store.index.reconstruct(i) for i in selected]),
+                        )
+                        self._scope = SemanticRetriever(
+                            self.embedder, view, k, threshold, hybrid_enabled, self.reranker, self.rrf_k
+                        )
+                        self._scope_key = key
+                    selected_result = self._scope.retrieve(query, k, threshold, hybrid_enabled, rerank)
+                    selected_result.retrieval_time = time.perf_counter() - start
+                    return selected_result
+                document_ids = None
         query_vec = self.embedder.embed_query(query)
         candidate_k = min(max(k * 3, 15), self.vector_store.size) if hybrid_enabled else k
-        pool_size = self.vector_store.size if document_ids is not None else candidate_k
+        pool_size = candidate_k
         raw_hits = self.vector_store.search(query_vec, top_k=pool_size)
-        if document_ids is not None:
-            raw_hits = [h for h in raw_hits if h["document_id"] in document_ids][:candidate_k]
         highest_score = raw_hits[0]["score"] if raw_hits else None
 
         candidates = raw_hits.copy()
@@ -156,19 +181,19 @@ class SemanticRetriever:
                 # Also search dense space with the typo-corrected/ordinal-expanded query.
                 exp_vec = self.embedder.embed_query(clean_q)
                 exp_hits = self.vector_store.search(exp_vec, top_k=pool_size)
-                if document_ids is not None:
-                    exp_hits = [h for h in exp_hits if h["document_id"] in document_ids][:candidate_k]
                 rankings.append([h["chunk_id"] for h in exp_hits])
-                seen_raw = {h["chunk_id"] for h in raw_hits}
+                seen_raw = {h["chunk_id"]: h for h in raw_hits}
                 for eh in exp_hits:
                     if eh["chunk_id"] not in seen_raw:
-                        candidates.append(dict(eh))
-                        seen_raw.add(eh["chunk_id"])
+                        seen_raw[eh["chunk_id"]] = dict(eh)
+                        candidates.append(seen_raw[eh["chunk_id"]])
+                    else:
+                        existing = seen_raw[eh["chunk_id"]]
+                        existing["original_score"] = existing["score"]
+                        existing["score"] = max(existing["score"], eh["score"])
+                    seen_raw[eh["chunk_id"]]["corrected_score"] = eh["score"]
             sparse_query = clean_q if clean_q != query else rewritten_query
             sparse = self._bm25.search(sparse_query, pool_size * 2)
-            if document_ids is not None:
-                sparse = [(i, score) for i, score in sparse
-                          if chunks[i]["document_id"] in document_ids][:candidate_k]
             by_id = {h["chunk_id"]: h for h in candidates}
             keyword_ids = []
             for i, score in sparse:
@@ -182,7 +207,7 @@ class SemanticRetriever:
                     by_id[key] = hit
                 by_id[key]["bm25_score"] = score
             rankings.append(keyword_ids)
-            fused = fuse(rankings)
+            fused = fuse(rankings, self.rrf_k)
             has_substantive = any(not _is_low_info_chunk(h["text"]) for h in candidates)
             for hit in candidates:
                 penalty = 0.05 if (has_substantive and _is_low_info_chunk(hit["text"])) else 0.0
@@ -201,38 +226,38 @@ class SemanticRetriever:
                 if (near or exact) and (
                     _matches_topic(query, hit["text"])
                     or (
-                        rewritten_query != query
+                        (rewritten_query != query or clean_q != query)
                         and len(q_term_set) >= 2
                         and q_term_set.issubset(set(terms(hit["text"])))
                         and hit.get("bm25_score", 0) > 0
                     )
                 ):
                     hit["keyword_fallback"] = True
-            filtered_hits = [h for h in candidates
-                             if h["score"] >= threshold or h.get("keyword_fallback")]
-        dropped = sum(h["score"] < threshold and not h.get("keyword_fallback")
-                      for h in raw_hits[:k])
+            filtered_hits = [
+                h for h in candidates if h["score"] >= threshold or h.get("keyword_fallback")
+            ]
+        dropped = sum(h["score"] < threshold and not h.get("keyword_fallback") for h in raw_hits[:k])
         if rerank and filtered_hits:
-            model = self.reranker if self.reranker is not None else load_reranker()
-            filtered_hits = rerank_hits(model, query, filtered_hits[:max(k, 20)])
+            try:
+                model = self.reranker if self.reranker is not None else load_reranker()
+                filtered_hits = rerank_hits(model, query, filtered_hits[: min(64, max(k, 20))])
+            except (RuntimeError, ValueError, ImportError, OSError):
+                logger.warning("Reranker unavailable; retaining fused ranking.")
 
         filtered_hits = filtered_hits[:k]
 
         # Expand short heading/TOC stubs with their immediately following same-page chunk.
         if self.vector_store.chunks:
-            chunk_pos_by_id = {
-                c.get("chunk_id"): idx for idx, c in enumerate(self.vector_store.chunks)
-            }
+            chunk_pos_by_id = {c.get("chunk_id"): idx for idx, c in enumerate(self.vector_store.chunks)}
             all_chunks = self.vector_store.chunks
             for item in filtered_hits:
                 if len(item.get("text", "")) < 120:
                     pos = chunk_pos_by_id.get(item.get("chunk_id"))
                     if pos is not None and pos + 1 < len(all_chunks):
                         nxt = all_chunks[pos + 1]
-                        if (
-                            nxt.get("document_id") == item.get("document_id")
-                            and nxt.get("page") == item.get("page")
-                        ):
+                        if nxt.get("document_id") == item.get("document_id") and nxt.get(
+                            "page"
+                        ) == item.get("page"):
                             item["text"] = f"{item['text'].rstrip()}\n{nxt['text'].lstrip()}"
 
         # Re-assign 1-based rank after threshold filtering and reranking
