@@ -39,6 +39,9 @@ data/raw/*.pdf
 data/processed/*
 !data/raw/.gitkeep
 !data/processed/.gitkeep
+storage/*
+!.gitkeep
+.streamlit/secrets.toml
 storage/*.faiss
 storage/*.json
 !storage/.gitkeep
