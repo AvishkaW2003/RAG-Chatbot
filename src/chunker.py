@@ -88,9 +88,7 @@ class TokenizerAdapter:
         try:
             from transformers import AutoTokenizer
 
-            self._hf_tokenizer = AutoTokenizer.from_pretrained(
-                self.model_name, local_files_only=True
-            )
+            self._hf_tokenizer = AutoTokenizer.from_pretrained(self.model_name, local_files_only=True)
             self.using_fallback = False
         except Exception:
             try:
@@ -276,10 +274,26 @@ def chunk_by_tokens(
         slice_fn = lambda s, e: " ".join(str(t) for t in tokens[s:e]).strip()
 
     chunks: list[str] = []
-    for start, end in _sliding_window_slices(len(tokens), eff_size, eff_overlap):
+    if tokenizer is not None and not isinstance(tokenizer, TokenizerAdapter):
+        offsets = []
+    start = 0
+    while start < len(tokens):
+        end = min(start + eff_size, len(tokens))
+        if end < len(tokens) and offsets:
+            # Keep paragraphs and sentences intact near the end of a window.
+            lower = start + max(eff_overlap + 1, int(eff_size * 0.75))
+            for i in range(end, lower, -1):
+                if "\n\n" in text[offsets[i - 1][1] : offsets[i][0]] or text[
+                    offsets[i - 1][0] : offsets[i - 1][1]
+                ].endswith((".", "!", "?")):
+                    end = i
+                    break
         chunk_str = slice_fn(start, end).strip()
         if chunk_str:
             chunks.append(chunk_str)
+        if end == len(tokens):
+            break
+        start = end - eff_overlap
     return chunks
 
 
@@ -316,7 +330,7 @@ def _section_records(records):
             else:
                 merged.append(pending)
         for section in merged:
-            yield dict(record, text=section)
+            yield dict(record, text=section, page_text=text)
 
 
 def chunk_documents(
@@ -355,6 +369,7 @@ def chunk_documents(
     adapter = tokenizer or (get_tokenizer() if strategy == "tokens" else None)
 
     all_chunks: list[dict[str, Any]] = []
+    seen_pages = set()
     doc_chunk_counters: dict[str, int] = {}
 
     for record in _section_records(records):
@@ -388,7 +403,9 @@ def chunk_documents(
             pos = doc_chunk_counters.get(doc_id, 0)
             doc_chunk_counters[doc_id] = pos + 1
 
-            token_count = len(adapter.encode(chunk_text)) if adapter is not None else len(chunk_text.split())
+            token_count = (
+                len(adapter.encode(chunk_text)) if adapter is not None else len(chunk_text.split())
+            )
             chunk_id = f"{doc_id}_p{page}_c{pos}"
 
             all_chunks.append(
@@ -398,11 +415,24 @@ def chunk_documents(
                     "source": source,
                     "page": page,
                     "text": chunk_text,
+                    **(
+                        {
+                            "page_text": record["page_text"],
+                            "original_text": record.get("original_text", record["page_text"]),
+                        }
+                        if (doc_id, page) not in seen_pages
+                        else {}
+                    ),
                     "chunk_position": pos,
+                    "page_label": record.get("page_label"),
+                    "provenance": record.get("provenance", "text"),
+                    "paragraph_position": record["page_text"].find(chunk_text),
+                    "coverage": record.get("coverage", {}),
                     "word_count": len(chunk_text.split()),
                     "token_count": token_count,
                 }
             )
+            seen_pages.add((doc_id, page))
 
     logger.info(
         "Created %d chunks from %d page records (strategy=%s, size=%d, overlap=%d).",
