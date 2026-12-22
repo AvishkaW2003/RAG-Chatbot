@@ -1,5 +1,9 @@
 **
 !requirements.txt
+!constraints.txt
+!.streamlit/
+!.streamlit/config.toml
+.streamlit/secrets.toml
 !app.py
 !config.py
 !src/
