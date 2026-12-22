@@ -93,6 +93,7 @@ class EmbeddingGenerator:
         self.batch_size = batch_size
         self.normalize = normalize
         self._model = model
+        self.cache_hits = self.cache_misses = 0
         self._query_cache_size = max(0, int(query_cache_size))
         self._query_cache: OrderedDict[str, np.ndarray] = OrderedDict()
 
@@ -165,7 +166,13 @@ class EmbeddingGenerator:
         """Embed the `text` field of a sequence of chunk dictionaries."""
         if not chunks:
             return np.empty((0, DEFAULT_EMBEDDING_DIM), dtype=np.float32)
-        texts = [str(chunk.get("text", "")) for chunk in chunks]
+        texts = [str(chunk.get("embedding_text", chunk["text"])) for chunk in chunks]
+        tokenizer = getattr(self.model, "tokenizer", None)
+        limit = getattr(self.model, "max_seq_length", None)
+        if tokenizer and isinstance(limit, int):
+            for text in texts:
+                if len(tokenizer.encode(text, add_special_tokens=True, truncation=False)) > limit:
+                    raise ValueError("Chunk exceeds embedding budget. Reduce chunk size or use token chunking.")
         return self.embed_texts(texts, batch_size=batch_size)
 
     def embed_query(self, query: str) -> np.ndarray:
@@ -177,9 +184,11 @@ class EmbeddingGenerator:
             raise ValueError("Query must be a non-empty string.")
         normalized_q = query.strip()
         if self._query_cache_size > 0 and normalized_q in self._query_cache:
+            self.cache_hits += 1
             self._query_cache.move_to_end(normalized_q)
             return self._query_cache[normalized_q].copy()
 
+        self.cache_misses += 1
         vec = self.embed_texts([normalized_q], batch_size=1)
         if self._query_cache_size > 0:
             self._query_cache[normalized_q] = vec.copy()
