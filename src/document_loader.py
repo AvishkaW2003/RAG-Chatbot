@@ -135,7 +135,9 @@ def load_pdf_from_bytes(
     raw_bytes: bytes,
     source_name: str,
     password: str | None = None,
-    ocr_language: str = '', tables: bool = False,
+    ocr_language: str = "",
+    tables: bool = False,
+    layout: bool = False,
 ) -> tuple[list[dict[str, Any]], DocumentIngestionStatus]:
     """
     Load and extract page-level records from PDF bytes.
@@ -148,6 +150,9 @@ def load_pdf_from_bytes(
     Returns:
         Tuple of (list of page record dicts, DocumentIngestionStatus).
     """
+    source_name = Path(source_name.replace("\\", "/")).name
+    if len(raw_bytes) > 50 * 1024 * 1024:
+        raise ValueError("PDF exceeds 50 MiB.")
     if not raw_bytes:
         status = DocumentIngestionStatus(
             document_id=compute_document_id(b"", source_name),
@@ -162,7 +167,7 @@ def load_pdf_from_bytes(
     try:
         reader = PdfReader(io.BytesIO(raw_bytes), strict=False)
     except (PdfReadError, Exception) as exc:
-        logger.warning("Failed to parse PDF '%s': %s", source_name, exc)
+        logger.warning("Unreadable PDF")
         status = DocumentIngestionStatus(
             document_id=document_id,
             source=source_name,
@@ -181,7 +186,7 @@ def load_pdf_from_bytes(
             except Exception:
                 continue
         if not decrypted:
-            logger.warning("Encrypted PDF '%s' could not be decrypted.", source_name)
+            logger.warning("Encrypted PDF could not be decrypted.")
             status = DocumentIngestionStatus(
                 document_id=document_id,
                 source=source_name,
@@ -201,6 +206,8 @@ def load_pdf_from_bytes(
         )
         return [], status
 
+    if total_pages > 1500:
+        raise ValueError("PDF exceeds 1500 pages.")
     if total_pages == 0:
         status = DocumentIngestionStatus(
             document_id=document_id,
@@ -217,10 +224,30 @@ def load_pdf_from_bytes(
     pages_with_images_no_text = 0
     total_chars = 0
 
+    issues = {"failed_pages": [], "ocr_required": [], "corrupt_pages": []}
+    pdf_metadata.update(issues)
+    try:
+        labels = reader.page_labels if "/PageLabels" in reader.trailer["/Root"] else []
+    except Exception:
+        labels = []
+    bookmarks = {}
+    try:
+        stack = list(reader.outline)
+        while stack:
+            node = stack.pop()
+            if isinstance(node, list):
+                stack.extend(node)
+            else:
+                bookmarks.setdefault(reader.get_destination_page_number(node) + 1, []).append(
+                    str(node.title)
+                )
+    except Exception:
+        pass
     enhanced = None
-    if tables or ocr_language:
+    if tables or ocr_language or layout:
         import pymupdf
         from src.workspace import enrich_page
+
         enhanced = pymupdf.open(stream=raw_bytes, filetype="pdf")
         if enhanced.needs_pass:
             enhanced.authenticate(password or "")
@@ -228,16 +255,38 @@ def load_pdf_from_bytes(
     for page_index, page in enumerate(reader.pages, start=1):
         try:
             text = page.extract_text() or ""
-        except Exception as exc:
-            logger.warning("Error extracting page %d of '%s': %s", page_index, source_name, exc)
+        except Exception:
+            issues["failed_pages"].append(page_index)
             text = ""
 
+        raw_text = text
+        blocks = []
+        if layout and enhanced is not None:
+            try:
+                blocks = [
+                    {"bbox": list(b[:4]), "text": b[4]}
+                    for b in enhanced[page_index - 1].get_text("blocks")
+                    if b[6] == 0 and b[4].strip()
+                ]
+                if blocks:
+                    from src.workspace import layout_text
+
+                    text = layout_text(blocks, enhanced[page_index - 1].rect.width)
+            except (RuntimeError, ValueError, IndexError):
+                issues["failed_pages"].append(page_index)
+
+        needs_ocr = not text.strip() and _page_has_images(page)
+        if needs_ocr:
+            issues["ocr_required"].append(page_index)
         if enhanced is not None:
             try:
                 text = enrich_page(enhanced[page_index - 1], text, ocr_language, tables)
-            except Exception as exc:
-                enhanced.close()
-                raise RuntimeError(f"PDF extraction failed on {source_name}, page {page_index}: {exc}") from exc
+            except Exception:
+                issues["failed_pages"].append(page_index)
+        if "\ufffd" in text or "\x00" in text:
+            issues["corrupt_pages"].append(page_index)
+        if total_chars + len(text) > 15_000_000:
+            raise ValueError("Extracted text exceeds the document limit.")
         stripped_len = len(text.strip())
         if stripped_len == 0:
             empty_pages += 1
@@ -255,6 +304,17 @@ def load_pdf_from_bytes(
                 "source": source_name,
                 "page": page_index,
                 "text": text,
+                "original_text": raw_text or text,
+                "blocks": blocks,
+                "bookmarks": bookmarks.get(page_index, []),
+                "page_label": labels[page_index - 1] if page_index <= len(labels) else None,
+                "provenance": "layout"
+                if blocks
+                else "ocr"
+                if not raw_text.strip()
+                else "pypdf+tables"
+                if tables
+                else "pypdf",
                 "metadata": {
                     **pdf_metadata,
                     "total_pages": total_pages,
@@ -265,12 +325,12 @@ def load_pdf_from_bytes(
     if enhanced is not None:
         enhanced.close()
 
-    likely_scanned = (
-        len(records) == 0 and total_pages > 0
-    ) or (
+    likely_scanned = (len(records) == 0 and total_pages > 0) or (
         pages_with_images_no_text > 0 and len(records) <= empty_pages
     )
 
+    for record in records:
+        record["coverage"] = {"pages": total_pages, "read": len(records), **issues}
     if len(records) == 0:
         file_status_label = "empty"
         err_msg = (
@@ -297,7 +357,9 @@ def load_pdf_from_bytes(
     return records, status
 
 
-def load_pdf_file(file_path: str | Path, password: str | None = None, ocr_language='', tables=False) -> tuple[list[dict[str, Any]], DocumentIngestionStatus]:
+def load_pdf_file(
+    file_path: str | Path, password: str | None = None, ocr_language="", tables=False, layout=False
+) -> tuple[list[dict[str, Any]], DocumentIngestionStatus]:
     """Load a single PDF from a filesystem path."""
     path = Path(file_path)
     if not path.exists() or not path.is_file():
@@ -309,14 +371,25 @@ def load_pdf_file(file_path: str | Path, password: str | None = None, ocr_langua
         )
         return [], status
 
+    if path.stat().st_size > 50 * 1024 * 1024:
+        raise ValueError("PDF exceeds 50 MiB.")
     raw_bytes = path.read_bytes()
-    return load_pdf_from_bytes(raw_bytes=raw_bytes, source_name=path.name, password=password, ocr_language=ocr_language, tables=tables)
+    return load_pdf_from_bytes(
+        raw_bytes=raw_bytes,
+        source_name=path.name,
+        password=password,
+        ocr_language=ocr_language,
+        tables=tables,
+        layout=layout,
+    )
 
 
 def load_pdfs(
     sources: Sequence[str | Path | BinaryIO],
     password: str | None = None,
-    ocr_language: str = '', tables: bool = False,
+    ocr_language: str = "",
+    tables: bool = False,
+    layout: bool = False,
 ) -> IngestionReport:
     """
     Load one or multiple PDF files from file paths or binary file-like objects
@@ -331,17 +404,28 @@ def load_pdfs(
     """
     report = IngestionReport()
 
+    if len(sources) > 20:
+        raise ValueError("Choose at most 20 files per upload.")
     for item in sources:
         if isinstance(item, (str, Path)):
-            records, status = load_pdf_file(item, password=password, ocr_language=ocr_language, tables=tables)
+            records, status = load_pdf_file(
+                item, password=password, ocr_language=ocr_language, tables=tables, layout=layout
+            )
         elif hasattr(item, "read"):
             name = getattr(item, "name", "uploaded.pdf")
             if hasattr(item, "seek"):
                 item.seek(0)
-            raw_bytes = item.read()
+            raw_bytes = item.read(50 * 1024 * 1024 + 1)
             if isinstance(raw_bytes, str):
                 raw_bytes = raw_bytes.encode("utf-8", errors="ignore")
-            records, status = load_pdf_from_bytes(raw_bytes=raw_bytes, source_name=Path(name).name, password=password, ocr_language=ocr_language, tables=tables)
+            records, status = load_pdf_from_bytes(
+                raw_bytes=raw_bytes,
+                source_name=Path(name).name,
+                password=password,
+                ocr_language=ocr_language,
+                tables=tables,
+                layout=layout,
+            )
         else:
             status = DocumentIngestionStatus(
                 document_id="invalid_input",
