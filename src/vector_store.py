@@ -12,10 +12,9 @@ entries in the chunk metadata list persisted as JSON.
 
 from __future__ import annotations
 
-import json
 import logging
-import os
 import threading
+from src import snapshot
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -51,6 +50,21 @@ class FaissVectorStore:
         self._indexed_document_ids: set[str] = set()
         self._indexed_chunk_ids: set[str] = set()
         self._lock = threading.RLock()
+        self.revision = None
+        self.model_name = None
+
+    @property
+    def structure(self):
+        from src.document_structure import build
+
+        with self._lock:
+            if getattr(self, "_structure_chunks", None) is not self.chunks or self._structure_len != len(
+                self.chunks
+            ):
+                self._structure = build(self.chunks)
+                self._structure_chunks = self.chunks
+                self._structure_len = len(self.chunks)
+            return self._structure
 
     @property
     def size(self) -> int:
@@ -122,16 +136,19 @@ class FaissVectorStore:
             accepted_indices: list[int] = []
             accepted_chunks: list[dict[str, Any]] = []
             skipped = 0
+            seen = set(self._indexed_chunk_ids)
 
             for idx, chunk in enumerate(chunks):
                 doc_id = str(chunk.get("document_id", ""))
                 chunk_id = str(chunk.get("chunk_id", ""))
                 if skip_duplicates and (
-                    (doc_id and doc_id in self._indexed_document_ids)
-                    or (chunk_id and chunk_id in self._indexed_chunk_ids)
+                    (doc_id and doc_id in self._indexed_document_ids) or (chunk_id and chunk_id in seen)
                 ):
                     skipped += 1
                     continue
+                if chunk_id and chunk_id in seen:
+                    raise VectorStoreError("A chunk ID must be unique")
+                seen.add(chunk_id)
                 accepted_indices.append(idx)
                 accepted_chunks.append(dict(chunk))
 
@@ -194,7 +211,7 @@ class FaissVectorStore:
             return results
 
     def remove_document(self, document_id: str) -> int:
-        '''Reuse the stored vectors and preserve their alignment with chunks.'''
+        """Reuse the stored vectors and preserve their alignment with chunks."""
         with self._lock:
             keep = [i for i, c in enumerate(self.chunks) if c["document_id"] != document_id]
             count = len(self.chunks) - len(keep)
@@ -211,23 +228,30 @@ class FaissVectorStore:
     def rebuild(self, chunks: Sequence[dict[str, Any]], embeddings: np.ndarray) -> dict[str, int]:
         """Clear the current index and rebuild it cleanly from scratch."""
         with self._lock:
-            self.clear(remove_files=False)
-            return self.add_chunks(chunks, embeddings, skip_duplicates=True)
+            fresh = FaissVectorStore(self.dimension)
+            stats = fresh.add_chunks(chunks, embeddings, skip_duplicates=True)
+            self.index, self.chunks = fresh.index, fresh.chunks
+            self._indexed_document_ids = fresh._indexed_document_ids
+            self._indexed_chunk_ids = fresh._indexed_chunk_ids
+            return stats
 
     def clear(self, remove_files: bool = True) -> None:
         """Reset in-memory FAISS index and metadata, optionally deleting persisted files."""
         with self._lock:
+            if remove_files and self.metadata_path and self.index_path:
+                with snapshot.lock(self.metadata_path):
+                    snapshot.check(self, self.metadata_path)
+                    self.metadata_path.unlink(missing_ok=True)
+                    self.index_path.unlink(missing_ok=True)
+                    snapshot.prune(self.index_path)
+                    self.revision = None
+
             self.index = faiss.IndexFlatIP(self.dimension)
             self.chunks = []
             self._indexed_document_ids = set()
             self._indexed_chunk_ids = set()
-
-            if remove_files:
-                for path in (self.index_path, self.metadata_path):
-                    if path is not None and path.exists():
-                        path.unlink()
-                        logger.info("Removed persisted vector store file: %s", path)
-
+            self._structure = {}
+            self._structure_chunks = None
             logger.info("Cleared FAISS vector store.")
 
     def save(
@@ -247,33 +271,10 @@ class FaissVectorStore:
             if target_index is None or target_meta is None:
                 raise VectorStoreError("Both index_path and metadata_path must be specified to save.")
 
-            target_index.parent.mkdir(parents=True, exist_ok=True)
-            target_meta.parent.mkdir(parents=True, exist_ok=True)
-
-            tmp_index = target_index.with_suffix(target_index.suffix + ".tmp")
-            tmp_meta = target_meta.with_suffix(target_meta.suffix + ".tmp")
-
             try:
-                faiss.write_index(self.index, str(tmp_index))
-                payload = {
-                    "dimension": self.dimension,
-                    "total_chunks": len(self.chunks),
-                    "document_ids": sorted(self._indexed_document_ids),
-                    "chunks": self.chunks,
-                }
-                tmp_meta.write_text(
-                    json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8"
-                )
-                os.replace(tmp_index, target_index)
-                os.replace(tmp_meta, target_meta)
-            finally:
-                for leftover in (tmp_index, tmp_meta):
-                    if leftover.exists():
-                        try:
-                            leftover.unlink()
-                        except OSError:
-                            pass
-
+                snapshot.commit(self, target_index, target_meta)
+            except (OSError, ValueError) as exc:
+                raise VectorStoreError(str(exc)) from exc
             self.index_path = target_index
             self.metadata_path = target_meta
             logger.info("Saved FAISS index (%d vectors) and metadata to disk.", self.size)
@@ -294,35 +295,24 @@ class FaissVectorStore:
                 f"Vector store files not found: index={idx_path.exists()}, metadata={meta_path.exists()}"
             )
 
-        loaded_index = faiss.read_index(str(idx_path))
-        raw_meta = json.loads(meta_path.read_text(encoding="utf-8"))
-
-        dim = int(raw_meta.get("dimension", loaded_index.d))
-        if loaded_index.d != dim:
-            raise VectorStoreError(
-                f"Index dimension ({loaded_index.d}) does not match metadata dimension ({dim})."
-            )
+        try:
+            data, matrix, revision = snapshot.read(idx_path, meta_path)
+        except (ValueError, OSError, TypeError, KeyError) as exc:
+            raise VectorStoreError("Index verification failed. Restore a trusted backup.") from exc
+        dim = data["dimension"]
         if expected_dimension is not None and dim != expected_dimension:
-            raise VectorStoreError(
-                f"Loaded dimension ({dim}) does not match expected dimension ({expected_dimension})."
-            )
-
-        chunks = list(raw_meta.get("chunks", []))
-        if loaded_index.ntotal != len(chunks):
-            raise VectorStoreError(
-                f"Corrupted store: FAISS index has {loaded_index.ntotal} vectors "
-                f"but metadata has {len(chunks)} chunks."
-            )
-
+            raise VectorStoreError("Embedding dimensions differ. Rebuild from originals.")
         store = cls(dimension=dim, index_path=idx_path, metadata_path=meta_path)
-        store.index = loaded_index
-        store.chunks = chunks
-        store._indexed_document_ids = {
-            str(c["document_id"]) for c in chunks if c.get("document_id")
-        }
-        store._indexed_chunk_ids = {
-            str(c["chunk_id"]) for c in chunks if c.get("chunk_id")
-        }
+        store.index.add(matrix)
+        chunks = store.chunks = data["chunks"]
+        store.model_name = data.get("model")
+        store.revision = revision
+        if "structure" in data:
+            store._structure = data["structure"]
+            store._structure_chunks = chunks
+            store._structure_len = len(chunks)
+        store._indexed_document_ids = {str(c["document_id"]) for c in chunks if c.get("document_id")}
+        store._indexed_chunk_ids = {str(c["chunk_id"]) for c in chunks if c.get("chunk_id")}
         logger.info("Reloaded FAISS vector store with %d chunks.", store.size)
         return store
 
