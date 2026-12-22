@@ -19,9 +19,21 @@ _HORIZONTAL_WS_RE = re.compile(r"[^\S\n]+")
 # Match 3 or more consecutive newlines so paragraph boundaries remain intact
 _EXCESS_NEWLINES_RE = re.compile(r"\n{3,}")
 # Match soft hyphen / zero-width characters introduced by some PDF generators
-_INVISIBLE_CHARS_RE = re.compile(r"[\u200b-\u200d\ufeff\u00ad]")
+_INVISIBLE_CHARS_RE = re.compile(r"[\u200b\ufeff\u00ad]")
 # Rejoin words hyphenated across a line break (e.g., "trans-\nformer" -> "transformer")
 _LINEBREAK_HYPHEN_RE = re.compile(r"([A-Za-z])-\n([A-Za-z])")
+
+
+def repair_unicode(text):
+    """Repair only reversible UTF-8 sequences misread as single-byte text."""
+    def fix(m):
+        for encoding in ("cp1252", "latin1"):
+            try:
+                return m[0].encode(encoding).decode("utf8")
+            except UnicodeError:
+                pass
+        return m[0]
+    return re.sub(r"[\xc2\xc3][^\s]|\xe2[^\s]{2}|\xf0[^\s]{3}", fix, text)
 
 
 def clean_text(text: str | None) -> str:
@@ -41,7 +53,7 @@ def clean_text(text: str | None) -> str:
     if not text or not isinstance(text, str):
         return ""
 
-    normalized = unicodedata.normalize("NFKC", text)
+    normalized = unicodedata.normalize("NFKC", repair_unicode(text))
     normalized = _INVISIBLE_CHARS_RE.sub("", normalized)
     normalized = normalized.replace("\r\n", "\n").replace("\r", "\n")
     normalized = _LINEBREAK_HYPHEN_RE.sub(r"\1\2", normalized)
@@ -69,6 +81,7 @@ def preprocess_documents(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if not cleaned:
             continue
         updated = dict(record)
+        updated.setdefault("original_text", record["text"])
         updated["text"] = cleaned
         cleaned_records.append(updated)
     return cleaned_records
