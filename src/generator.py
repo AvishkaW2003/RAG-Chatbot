@@ -14,6 +14,8 @@ import json
 import logging
 import os
 import time
+import random
+from functools import cached_property
 from dataclasses import dataclass
 from typing import Any, Iterator, Sequence
 from urllib.parse import urlparse
@@ -23,6 +25,14 @@ import requests
 logger = logging.getLogger(__name__)
 
 _TRANSIENT_HTTP_STATUSES = frozenset({429, 502, 503, 504})
+
+
+def utf8_lines(response):
+    for line in response.iter_lines(decode_unicode=False):
+        try:
+            yield line.decode("utf-8", errors="strict") if isinstance(line, bytes) else line
+        except UnicodeDecodeError as exc:
+            raise LLMError("Invalid UTF-8 stream") from exc
 
 
 class LLMError(Exception):
@@ -48,6 +58,27 @@ class BaseLLMGenerator:
     """Common interface for LLM generation providers."""
 
     provider_name: str = "base"
+
+    @cached_property
+    def http(self):
+        session = requests.Session()
+        session.trust_env = False
+        session.max_redirects = 0
+        return session
+
+    def stream_request(self, url, **kwargs):
+        # Only retry rejected requests before any stream text is delivered.
+        for attempt in range(3):
+            response = self.http.post(url, **kwargs)
+            if response.status_code not in _TRANSIENT_HTTP_STATUSES or attempt == 2:
+                return response
+            delay = response.headers.get("Retry-After", "")
+            response.close()
+            wait = min(int(delay), 8) if delay.isdecimal() and len(delay) < 5 else 0.4 * 2**attempt
+            time.sleep(wait + random.uniform(0, 0.2))
+
+    def probe_model(self):
+        return self.health_check()
 
     def generate(
         self,
@@ -104,7 +135,7 @@ class OllamaGenerator(BaseLLMGenerator):
     def health_check(self) -> tuple[bool, str]:
         """Check whether the Ollama daemon is reachable and whether `self.model` is pulled."""
         try:
-            resp = requests.get(
+            resp = self.http.get(
                 f"{self.base_url}/api/tags",
                 timeout=5,
                 **self._proxy_kwargs(),
@@ -113,8 +144,7 @@ class OllamaGenerator(BaseLLMGenerator):
             data = resp.json()
             available_models = [m.get("name", "") for m in data.get("models", [])]
             if self.model in available_models or any(
-                m.split(":")[0] == self.model.split(":")[0] and self.model == m
-                for m in available_models
+                m.split(":")[0] == self.model.split(":")[0] and self.model == m for m in available_models
             ):
                 return True, f"Ollama online; model '{self.model}' is ready."
             if available_models:
@@ -132,8 +162,8 @@ class OllamaGenerator(BaseLLMGenerator):
                 False,
                 f"Cannot connect to Ollama at {self.base_url}. Ensure Ollama is installed and running.",
             )
-        except Exception as exc:
-            return False, f"Ollama status check failed: {exc}"
+        except Exception:
+            return False, "Ollama status check failed."
 
     def _build_payload(
         self,
@@ -165,10 +195,10 @@ class OllamaGenerator(BaseLLMGenerator):
         payload = self._build_payload(messages, temperature, top_p, max_tokens, stream=False)
 
         try:
-            resp = requests.post(
+            resp = self.http.post(
                 url,
                 json=payload,
-                timeout=self.timeout,
+                timeout=(5, self.timeout),
                 **self._proxy_kwargs(),
             )
         except requests.exceptions.Timeout as exc:
@@ -188,7 +218,7 @@ class OllamaGenerator(BaseLLMGenerator):
                 f"Ollama model '{self.model}' not found. Pull it first with `ollama pull {self.model}`."
             )
         if resp.status_code >= 400:
-            raise LLMError(f"Ollama returned HTTP {resp.status_code}: {resp.text[:300]}")
+            raise LLMError(f"Ollama returned HTTP {resp.status_code}")
 
         try:
             body = resp.json()
@@ -218,35 +248,39 @@ class OllamaGenerator(BaseLLMGenerator):
         payload = self._build_payload(messages, temperature, top_p, max_tokens, stream=True)
 
         try:
-            with requests.post(
+            with self.stream_request(
                 url,
                 json=payload,
-                timeout=self.timeout,
+                timeout=(5, self.timeout),
                 stream=True,
                 **self._proxy_kwargs(),
             ) as resp:
                 if resp.status_code >= 400:
-                    raise LLMError(f"Ollama streaming error HTTP {resp.status_code}: {resp.text[:300]}")
-                for line in resp.iter_lines(decode_unicode=True):
+                    raise LLMError(f"Ollama streaming error HTTP {resp.status_code}")
+                for line in utf8_lines(resp):
                     if not line:
                         continue
                     try:
                         chunk_data = json.loads(line)
-                    except ValueError:
-                        continue
+                    except ValueError as exc:
+                        raise LLMError("Malformed stream event") from exc
+                    if not isinstance(chunk_data, dict) or "error" in chunk_data:
+                        raise LLMError("Invalid model response")
                     token = chunk_data.get("message", {}).get("content", "")
                     if token:
                         yield token
                     if chunk_data.get("done"):
                         break
+                else:
+                    raise LLMError("Incomplete model response")
         except requests.exceptions.Timeout as exc:
             raise LLMConnectionError(
                 f"Ollama streaming request timed out after {self.timeout}s."
             ) from exc
         except requests.exceptions.ConnectionError as exc:
-            raise LLMConnectionError(
-                f"Could not connect to Ollama at {self.base_url}."
-            ) from exc
+            raise LLMConnectionError(f"Could not connect to Ollama at {self.base_url}.") from exc
+        except requests.RequestException as exc:
+            raise LLMError("Interrupted stream") from exc
 
 
 class OpenAIGenerator(BaseLLMGenerator):
@@ -283,14 +317,22 @@ class OpenAIGenerator(BaseLLMGenerator):
             return False, "OPENAI_API_KEY is not configured."
         return True, f"OpenAI API key detected (cloud model: '{self.model}')."
 
-    def _create_client(self) -> Any:
+    def probe_model(self):
+        try:
+            self.client.with_options(timeout=5, max_retries=0).models.retrieve(self.model)
+            return True, "Model available."
+        except Exception:
+            return False, "Unable to confirm model access."
+
+    @cached_property
+    def client(self) -> Any:
         try:
             from openai import OpenAI
         except ImportError as exc:
             raise LLMConnectionError(
                 "The 'openai' package is not installed. Run `pip install openai`."
             ) from exc
-        return OpenAI(api_key=self._resolve_api_key(), timeout=self.timeout)
+        return OpenAI(api_key=self._resolve_api_key(), timeout=self.timeout, max_retries=2)
 
     def generate(
         self,
@@ -300,7 +342,7 @@ class OpenAIGenerator(BaseLLMGenerator):
         max_tokens: int = 512,
     ) -> GenerationResult:
         logger.info("Sending retrieved context to cloud OpenAI model '%s'.", self.model)
-        client = self._create_client()
+        client = self.client
         try:
             response = client.chat.completions.create(
                 model=self.model,
@@ -334,7 +376,7 @@ class OpenAIGenerator(BaseLLMGenerator):
         max_tokens: int = 512,
     ) -> Iterator[str]:
         logger.info("Streaming response from cloud OpenAI model '%s'.", self.model)
-        client = self._create_client()
+        client = self.client
         try:
             stream_resp = client.chat.completions.create(
                 model=self.model,
@@ -378,14 +420,12 @@ class GeminiGenerator(BaseLLMGenerator):
         self.model = model
         self._explicit_api_key = api_key
         self.timeout = int(timeout)
-        self.max_retries = max(0, int(max_retries))
+        self.max_retries = min(3, max(0, int(max_retries)))
         self.retry_backoff = max(0.0, float(retry_backoff))
 
     def _resolve_api_key(self) -> str:
         key = (
-            self._explicit_api_key
-            or os.getenv("GEMINI_API_KEY", "")
-            or os.getenv("GOOGLE_API_KEY", "")
+            self._explicit_api_key or os.getenv("GEMINI_API_KEY", "") or os.getenv("GOOGLE_API_KEY", "")
         ).strip()
         if not key:
             raise LLMConnectionError(
@@ -396,9 +436,7 @@ class GeminiGenerator(BaseLLMGenerator):
 
     def health_check(self) -> tuple[bool, str]:
         key = (
-            self._explicit_api_key
-            or os.getenv("GEMINI_API_KEY", "")
-            or os.getenv("GOOGLE_API_KEY", "")
+            self._explicit_api_key or os.getenv("GEMINI_API_KEY", "") or os.getenv("GOOGLE_API_KEY", "")
         ).strip()
         if not key:
             return (
@@ -406,6 +444,19 @@ class GeminiGenerator(BaseLLMGenerator):
                 "GEMINI_API_KEY is not configured. Set it in `.env` or paste it above.",
             )
         return True, f"Gemini API key configured (cloud model: '{self.model}')."
+
+    def probe_model(self):
+        try:
+            r = self.http.get(
+                f"{self.BASE_URL}/{self.model}",
+                headers={"x-goog-api-key": self._resolve_api_key()},
+                timeout=(4, 6),
+            )
+            if r.ok and "generateContent" in r.json().get("supportedGenerationMethods", []):
+                return True, "Model available."
+        except (requests.RequestException, ValueError, LLMError, AttributeError):
+            pass
+        return False, "Unable to confirm model access."
 
     @staticmethod
     def _convert_messages(
@@ -481,7 +532,7 @@ class GeminiGenerator(BaseLLMGenerator):
         last_exc: Exception | None = None
         for attempt in range(self.max_retries + 1):
             try:
-                resp = requests.post(url, headers=headers, json=payload, timeout=self.timeout)
+                resp = self.http.post(url, headers=headers, json=payload, timeout=(5, self.timeout))
             except requests.exceptions.Timeout as exc:
                 last_exc = LLMConnectionError(
                     f"Gemini API request timed out after {self.timeout}s for model '{self.model}'."
@@ -499,17 +550,17 @@ class GeminiGenerator(BaseLLMGenerator):
                     attempt + 1,
                     self.max_retries + 1,
                 )
-                last_exc = LLMError(f"Gemini API HTTP {resp.status_code}: {resp.text[:300]}")
+                last_exc = LLMError(f"Gemini API HTTP {resp.status_code}")
 
             if attempt < self.max_retries and self.retry_backoff > 0:
-                time.sleep(self.retry_backoff * (2**attempt))
+                time.sleep(self.retry_backoff * (2**attempt) * random.uniform(0.8, 1.2))
 
         if resp is None:
             assert last_exc is not None
             raise last_exc
 
         if resp.status_code >= 400:
-            raise LLMError(f"Gemini API HTTP {resp.status_code}: {resp.text[:300]}")
+            raise LLMError(f"Gemini API HTTP {resp.status_code}")
 
         try:
             body = resp.json()
@@ -546,18 +597,16 @@ class GeminiGenerator(BaseLLMGenerator):
         logger.info("Streaming response from cloud Gemini model '%s'.", self.model)
 
         try:
-            with requests.post(
+            with self.stream_request(
                 url,
                 headers=headers,
                 json=payload,
-                timeout=self.timeout,
+                timeout=(5, self.timeout),
                 stream=True,
             ) as resp:
                 if resp.status_code >= 400:
-                    raise LLMError(
-                        f"Gemini API streaming error HTTP {resp.status_code}: {resp.text[:300]}"
-                    )
-                for raw_line in resp.iter_lines(decode_unicode=True):
+                    raise LLMError(f"Gemini API streaming error HTTP {resp.status_code}")
+                for raw_line in utf8_lines(resp):
                     if not raw_line or not raw_line.startswith("data:"):
                         continue
                     json_str = raw_line[5:].strip()
@@ -565,8 +614,8 @@ class GeminiGenerator(BaseLLMGenerator):
                         continue
                     try:
                         chunk_data = json.loads(json_str)
-                    except ValueError:
-                        continue
+                    except ValueError as exc:
+                        raise LLMError("Malformed stream event") from exc
                     token = self._extract_text(chunk_data)
                     if token:
                         yield token
