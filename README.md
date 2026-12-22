@@ -1,5 +1,17 @@
 # PDF Question Answering Chatbot Using RAG (From Scratch)
 
+**Private evaluation build. Public deployment is blocked.** See [measured results and limitations](docs/results.md), [audit](docs/audit.md), [architecture in English and Sinhala](docs/architecture.md) and [deployment, authentication and recovery](docs/operations.md).
+
+From Git Bash with the existing environment, run
+~~~bash
+./.venv/Scripts/python.exe -m streamlit run app.py
+~~~
+Open http://127.0.0.1:8501. Save a full backup of storage and retain original PDFs before changing the index. New saves use schema 2 and require the new reader. A separate volume is required to rebuild for a new model. The Docker image defaults to authenticated mode. Local mode is for one trusted user only.
+
+Counting, numbered lookups and enumeration use indexed structure when available. Ask for a filename to narrow the scope. Counts distinguish stated totals from observed entries. A partial result identifies gaps. Check paired citations for ambiguous scan text. Generated answers require a configured model and explicit permission for cloud processing. Developer diagnostics shows routing, retrieval scores and timing. Responses are provisional while streaming.
+
+
+
 A complete, modular, educational **Retrieval-Augmented Generation (RAG)** application built from scratch in Python — without LangChain or LlamaIndex — so you can inspect and understand every stage of document ingestion, chunking, semantic embedding, FAISS vector search, prompt grounding, local LLM generation, and evaluation.
 
 ---
@@ -13,7 +25,7 @@ A complete, modular, educational **Retrieval-Augmented Generation (RAG)** applic
 - **Persistent Vector Search:** Uses `faiss.IndexFlatIP` for exact cosine similarity search, paired with synchronized `chunks.json` metadata and duplicate document prevention.
 - **Grounded Prompting & Citation Validation:** Mitigates hallucinations and prompt injection by wrapping retrieved chunks as untrusted data with explicit `[S1]`, `[S2]` source IDs and validating cited IDs in the final answer.
 - **Local-First LLM Support:** Uses **Ollama (`llama3.2:3b`)** locally by default (no paid API key required), with **OpenAI API** available as an optional cloud provider.
-- **Interactive Streamlit UI:** Multi-file upload, sidebar tuning controls, streaming answers, expandable passages with page numbers & similarity scores, conversation history, and a live metrics dashboard.
+- **Interactive Streamlit UI:** Multi-file upload, sidebar tuning controls, streaming answers, expandable passages with page numbers & similarity scores, conversation history, and optional developer diagnostics.
 - **Evaluation & Learning Notebook:** Includes retrieval/generation metrics (`src/evaluator.py`) and a 17-section step-by-step Jupyter Notebook (`notebooks/RAG_From_Scratch.ipynb`).
 
 ---
@@ -291,16 +303,14 @@ Review the linked passages before relying on a claim. Streaming displays text be
 ## PDF workspace
 
 Run `python -m streamlit run app.py` after installing requirements.
-Use a private single-user installation. All sessions share the index,
-report and optional chat file. Avoid simultaneous edits across tabs.
+Local mode is single-user. OIDC mode partitions storage by verified identity. Reload after a conflicting edit.
 
 - Click a citation below an answer to see its passage and page. Keep the PDF
   attached or reattach the same original under the same name. Highlights
   require matching text in the original PDF. OCR-only pages may lack them.
 - Enable Save chat to replace storage/chat.json in plaintext after each
   answer. Restore saved chat loads it manually. Delete saved chat removes it.
-  Clearing chat with saving enabled also deletes that file. Removing a PDF
-  from search leaves conversation text and saved reports intact.
+  Clearing chat with saving enabled also deletes that file. Removing a PDF clears the current workspace chat and its saved copy. Reports and backups are separate.
 - To change extraction settings, remove the selected PDF and reindex it.
   Table extraction appends detected grid rows and may repeat native text.
   OCR runs on pages without text. Install Tesseract language data and set
@@ -316,23 +326,10 @@ report and optional chat file. Avoid simultaneous edits across tabs.
 ### Evaluation
 
 Run `python -m evaluation.dashboard evaluation/test_questions.json` with a
-dataset matching the indexed PDFs. Refresh and open Evaluation results.
+dataset matching the indexed PDFs. In local mode, enable Developer diagnostics and open Evaluation results.
 This replaces evaluation/results.json. Generation metrics are also displayed
 when present in a RAGEvaluator report.
 
 The local Pet Health Passport check ranked the target first on 8/8 questions.
 One of three unsupported questions (GPS tracking) returned a passage.
 This measures retrieval only on a small fixture.
-
-### Private Docker deployment
-
-~~~powershell
-docker build -t pdf-workspace .
-docker run --rm -p 127.0.0.1:8501:8501 -v pdf-storage:/app/storage -e OLLAMA_BASE_URL=http://host.docker.internal:11434 pdf-workspace
-~~~
-
-Open http://localhost:8501. First launch downloads model weights. Supply
-a reachable Ollama server with the configured model. The image includes
-English OCR data and excludes secrets, local indexes, PDFs and reports.
-Mount a report at /app/evaluation/results.json to display it. Keep the
-port private because the app has no per-user access controls.
