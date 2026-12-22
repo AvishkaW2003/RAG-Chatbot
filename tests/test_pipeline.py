@@ -252,7 +252,7 @@ class TestGeneratorErrors:
             captured_kwargs.update(kwargs)
             return FakeResp()
 
-        monkeypatch.setattr(requests, "get", _fake_get)
+        monkeypatch.setattr(requests.Session, "get", staticmethod(_fake_get))
         gen = OllamaGenerator(model="llama3.2:3b", base_url="http://localhost:11434")
         ok, _ = gen.health_check()
         assert ok is True
@@ -262,7 +262,7 @@ class TestGeneratorErrors:
         def _fail_post(*args, **kwargs):
             raise requests.exceptions.ConnectionError("Connection refused")
 
-        monkeypatch.setattr(requests, "post", _fail_post)
+        monkeypatch.setattr(requests.Session, "post", _fail_post)
         gen = OllamaGenerator(model="llama3.2:3b", base_url="http://localhost:11434")
         with pytest.raises(LLMConnectionError):
             gen.generate([{"role": "user", "content": "Hello"}])
@@ -313,7 +313,7 @@ class TestGeneratorErrors:
             captured["stream"] = stream
             return FakeGeminiResponse()
 
-        monkeypatch.setattr(requests, "post", _fake_post)
+        monkeypatch.setattr(requests.Session, "post", staticmethod(_fake_post))
         gen = GeminiGenerator(model="gemini-3.5-flash-lite", api_key="test-gemini-key")
         ok, msg = gen.health_check()
         assert ok is True
@@ -341,7 +341,7 @@ class TestGeneratorErrors:
             status_code = 400
             text = "Bad request"
 
-        monkeypatch.setattr(requests, "post", lambda *a, **kw: FakeErrorResp())
+        monkeypatch.setattr(requests.Session, "post", lambda *a, **kw: FakeErrorResp())
         gen = GeminiGenerator(model="gemini-3.5-flash-lite", api_key="secret-key", retry_backoff=0.0)
         with pytest.raises(LLMError):
             gen.generate([{"role": "user", "content": "Hi"}])
@@ -367,7 +367,7 @@ class TestGeneratorErrors:
                 {"candidates": [{"content": {"parts": [{"text": "Recovered [S1]."}]}}]},
             )
 
-        monkeypatch.setattr(requests, "post", _flaky_post)
+        monkeypatch.setattr(requests.Session, "post", _flaky_post)
         gen = GeminiGenerator(
             model="gemini-3.5-flash-lite",
             api_key="secret-key",
