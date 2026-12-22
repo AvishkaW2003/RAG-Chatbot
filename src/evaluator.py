@@ -46,6 +46,18 @@ def _tokenize_norm(text: str) -> list[str]:
     return _TOKEN_RE.findall((text or "").lower())
 
 
+def ndcg_at_k(ids, relevant, k):
+    from math import log2
+    ideal = sum(1/log2(i+2) for i in range(min(k,len(relevant))))
+    seen = set()
+    score = 0.
+    for i, key in enumerate(ids[:k]):
+        if key in relevant and key not in seen:
+            score += 1/log2(i+2)
+        seen.add(key)
+    return score/ideal if ideal else 0.
+
+
 def precision_at_k(retrieved_ids: Sequence[str], relevant_ids: set[str], k: int) -> float:
     """Fraction of top-K retrieved items that are relevant."""
     if k <= 0:
@@ -192,6 +204,7 @@ class RAGEvaluator:
         r_scores: list[float] = []
         hit_scores: list[float] = []
         mrr_scores: list[float] = []
+        ndcg = []
 
         faithfulness_scores: list[float] = []
         relevance_scores: list[float] = []
@@ -233,6 +246,7 @@ class RAGEvaluator:
                 r_scores.append(r_k)
                 hit_scores.append(hr_k)
                 mrr_scores.append(rr)
+                ndcg.append(ndcg_at_k(dedup_retrieved,relevant_keys,top_k))
             else:
                 p_k = r_k = hr_k = rr = None
 
@@ -324,6 +338,7 @@ class RAGEvaluator:
                 "mean_recall_at_k": _mean(r_scores),
                 "hit_rate_at_k": _mean(hit_scores),
                 "mrr": _mean(mrr_scores),
+                "ndcg_at_k": _mean(ndcg),
             },
             "generation_metrics": (
                 {
