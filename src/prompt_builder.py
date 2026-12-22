@@ -134,7 +134,7 @@ def build_rag_prompt(
 
     for idx, chunk in enumerate(retrieved_chunks, start=1):
         source_id = f"S{idx}"
-        filename = str(chunk.get("source", "unknown.pdf"))
+        filename = _sanitize_untrusted_text(str(chunk.get("source", "unknown.pdf"))).replace("\n"," ")
         page = chunk.get("page", "?")
         score = float(chunk.get("score", 0.0))
         chunk_id = str(chunk.get("chunk_id", f"chunk_{idx}"))
@@ -172,6 +172,8 @@ def build_rag_prompt(
             "document_id": chunk.get("document_id", ""),
             "source": filename,
             "page": page,
+            "heading": chunk.get("heading",""),
+            "page_label": chunk.get("page_label"),
             "score": score,
             "text": text,
         }
@@ -205,7 +207,7 @@ def build_rag_prompt(
         "Instructions: Answer using ONLY the retrieved document passages above. "
         "Cite sources inline using their exact identifiers like [S1] or [S2]. "
         "If the context does not contain enough information to answer, state clearly "
-        "that the answer could not be found in the uploaded documents."
+        "that the available passages do not establish an answer."
     )
 
     user_prompt = "\n\n".join(user_sections)
