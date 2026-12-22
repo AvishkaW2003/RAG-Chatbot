@@ -1,4 +1,5 @@
 """Question routing, balanced document coverage and local evidence checks."""
+
 import re
 from collections import Counter, defaultdict
 from itertools import zip_longest
@@ -21,41 +22,6 @@ ORDINAL = re.compile(r"\b(" + "|".join(ORDINAL_WORDS) + r"|\d{1,3}(?:st|nd|rd|th
 PAGE = re.compile(r"\bpage\s*#?\s*(\d+)\b", re.I)
 
 
-def contents_entry(question, chunks):
-    """Recover an entry split across chunks of a single contents page."""
-    match = re.fullmatch(
-        r"\s*(?:(?:what (?:is|ia)|explain|show me|tell me about)\s+)?(?:the\s+)?"
-        rf"(?:({ORDINAL.pattern})\s+(law|low|rule|chapter|section)|"
-        r"(law|low|rule|chapter|section)\s*#?(\d{1,3}))\s*[?.!]*", question, re.I
-    )
-    if not match:
-        return None
-    ordinal, _, kind, label, digits = match.groups()
-    kind = (kind or label).lower()
-    if kind == "low":
-        kind = "law"
-    word = (ordinal or digits).lower()
-    number = ORDINAL_WORDS.index(word) + 1 if word in ORDINAL_WORDS else int(re.match(r"\d+", word)[0])
-    marker = re.compile(rf"(?im)^{kind}['’]?\s+(\d+)\s+page\s+\S+[ \t]*$")
-    entries = {}
-    for i, chunk in enumerate(chunks):
-        for heading in marker.finditer(chunk["text"]):
-            if int(heading[1]) != number:
-                continue
-            body = chunk["text"][heading.end():]
-            for neighbor in chunks[i+1:i+4]:
-                if neighbor["document_id"] != chunk["document_id"] or neighbor["page"] != chunk["page"]:
-                    break
-                if marker.search(body):
-                    break
-                body += "\n" + neighbor["text"]
-            body = marker.split(body, maxsplit=1)[0].strip()
-            if body:
-                entries[chunk["document_id"]] = dict(chunk, text=heading[0] + "\n" + body)
-    if len(entries) == 1:
-        return f"Explain {kind} {number}.", next(iter(entries.values()))
-
-
 def _last_assistant_has_list(history) -> bool:
     for msg in reversed(history or []):
         if msg.get("role") == "assistant":
@@ -69,7 +35,8 @@ def classify(question, history, overview):
     if PAGE.search(q):
         return "page"
     if re.search(r"\b(compare|comparison|differences?|versus|vs)\b", q) and (
-        re.search(r"\b(pdfs?|documents?|files?|both|them|these|two)\b", q) or q.strip(" ?") == "what are the differences"
+        re.search(r"\b(pdfs?|documents?|files?|both|them|these|two)\b", q)
+        or q.strip(" ?") == "what are the differences"
     ):
         return "comparison"
     if re.search(
@@ -77,12 +44,15 @@ def classify(question, history, overview):
         q,
     ):
         return "list"
-    if re.search(r"\b(summari[sz]e|summary|overview)\b", q) and not re.search(r"\b(it|that|this answer)\b", q):
+    if re.search(r"\b(summari[sz]e|summary|overview)\b", q) and not re.search(
+        r"\b(it|that|this answer)\b", q
+    ):
         return "summary"
     if history and (
         (ORDINAL.search(q) and _last_assistant_has_list(history))
         or re.search(
-            r"\b(it|its|that|they|them|those|these|elaborate|simplify|explain more|more details|this one)\b", q
+            r"\b(it|its|that|they|them|those|these|elaborate|simplify|explain more|more details|this one)\b",
+            q,
         )
     ):
         return "followup"
@@ -105,8 +75,12 @@ def contextualize(question, history):
                 word = ordinal[0].lower()
                 index = int(word[:-2]) if word[0].isdigit() else ORDINAL_WORDS.index(word) + 1
                 if 1 <= index <= len(items):
-                    return f"{items[index-1][:240]} {question}"
-            if re.search(r"\b(it|its|that|they|them|those|these|elaborate|simplify|explain more|more details|this one)\b", question, re.I):
+                    return f"{items[index - 1][:240]} {question}"
+            if re.search(
+                r"\b(it|its|that|they|them|those|these|elaborate|simplify|explain more|more details|this one)\b",
+                question,
+                re.I,
+            ):
                 return f"{content[:300]} {previous[:180]} {question}".strip()
             return question
     return question
@@ -125,8 +99,12 @@ def document_scope(question, chunks):
     if re.search(r"[\w-]+\.pdf\b", remaining):
         return []
     if not named:
-        named = {name for name in names if len(Path(name).stem) >= 4 and
-                 re.search(r"\b" + re.escape(Path(name).stem) + r"\b", question, re.I)}
+        named = {
+            name
+            for name in names
+            if len(Path(name).stem) >= 4
+            and re.search(r"\b" + re.escape(Path(name).stem) + r"\b", question, re.I)
+        }
     return [c for c in chunks if c["source"] in named] if named else chunks
 
 
@@ -172,7 +150,7 @@ def excerpts(chunks, budget, question, comparison=False):
         sentences = re.split(r"(?<=[.!?])\s+|\n+", text)
         best = max(sentences, key=importance)
         start = min(text.index(best), len(text) - allowance)
-        excerpt = text[start:start + allowance].strip()
+        excerpt = text[start : start + allowance].strip()
         result.append(dict(c, text=excerpt, shortened=True))
     return result
 
@@ -182,9 +160,16 @@ def evidence_warnings(answer, prompt, mode):
     warnings = []
     if not answer.strip():
         return ["The model returned an empty answer."]
-    if re.search(r"could not be found|couldn't find|insufficient information|not enough information", answer, re.I):
+    if re.search(
+        r"could not be found|couldn't find|insufficient information|not enough information", answer, re.I
+    ):
         if len(answer.splitlines()) == 1 and "[S" not in answer:
             return []
+    if mode == "structured":
+        cited, invalid = extract_cited_source_ids(answer, set(prompt.source_map))
+        if invalid or set(cited) != set(prompt.source_map):
+            return ["The structured answer has incomplete citation coverage."]
+        return []
     docs = set()
     for claim in re.split(r"\n+|(?<=[.!?])\s+(?!\[S)", answer):
         ids, _ = extract_cited_source_ids(claim, set(prompt.source_map))
@@ -211,10 +196,24 @@ def evidence_warnings(answer, prompt, mode):
             if acronym not in {"YES", "NO", "PDF", "ID"} and not re.search(
                 r"\b" + re.escape(acronym) + r"\b", evidence, re.I
             ):
-                warnings.append(f"Check the reference to {acronym}. That term is absent from the cited passage.")
+                warnings.append(
+                    f"Check the reference to {acronym}. That term is absent from the cited passage."
+                )
         words = set(terms(plain))
-        if words and len(words.intersection(terms(evidence))) / len(words) < .25:
-            warnings.append("A statement shares little wording with its cited passage. Check the source.")
+        if len(words) >= 2:
+            for sentence in re.split(r"[.!?\n]", evidence):
+                common = words.intersection(terms(sentence))
+                if len(common) >= 2 and len(common) >= len(words) * 0.7:
+                    negation = r"\b(?:not|never|cannot|no|without)\b"
+                    if bool(re.search(negation, sentence, re.I)) != bool(
+                        re.search(negation, plain, re.I)
+                    ):
+                        warnings.append("Check a possible contradiction in the cited passage.")
+                        break
+        if words and len(words.intersection(terms(evidence))) / len(words) < 0.25:
+            warnings.append(
+                "A statement shares little wording with its cited passage. Check the source."
+            )
     if mode == "comparison" and len(docs) < len({c["document_id"] for c in prompt.included_sources}):
         warnings.append("The comparison does not cite every included PDF.")
     return list(dict.fromkeys(warnings))
